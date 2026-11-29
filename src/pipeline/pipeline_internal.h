@@ -1002,6 +1002,83 @@ void cbm_pipeline_import_maps_build(const cbm_pipeline_ctx_t *ctx, const cbm_fil
                                     CBMHashTable **namespace_map, cbm_scala_index_t **scala_index);
 void cbm_pipeline_import_maps_free(CBMHashTable *namespace_map, cbm_scala_index_t *scala_index);
 
+/* An IMPORTS edge's properties: {"local_name":..} plus, for an ES re-export,
+ * "reexport": the name the source module exports ("*" for `export *`). Both
+ * import-edge writers use it, so the re-export walk reads one format. */
+void cbm_pipeline_import_edge_props(const CBMImport *imp, char *buf, size_t size);
+
+/* Writes a JS/TS file's explicitly exported non-declaration names (named
+ * re-exports, local renames, destructured exports) as "ts_exports" on its
+ * File node, so the re-export walk lets them shadow `export *`, and the
+ * declaration its `export default` names as "ts_default", so a default import
+ * can reach it. Both import-edge writers call it once per file. */
+void cbm_pipeline_ts_record_exports(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *file_node,
+                                    const CBMFileResult *result, const char *rel);
+
+/* The module that DEFINES `name` as exported by `module` (a Module, or a
+ * Folder whose index file is the barrel), following ES re-exports through the
+ * IMPORTS edges' "reexport" properties: `module` itself when it defines the
+ * name. The name there is written to out_name (a re-export can rename it).
+ * NULL when nothing defines it, or when `export *` leaves two candidates: a
+ * re-export chain is followed exactly or not at all, never guessed. A name
+ * exported by `export * as name from './x'` yields module x with out_name "*". */
+const cbm_gbuf_node_t *cbm_pipeline_ts_reexport_target(const cbm_gbuf_t *gbuf, const char *project,
+                                                       const cbm_gbuf_node_t *module,
+                                                       const char *name, char *out_name,
+                                                       size_t out_size);
+
+/* The Function or Class a JS/TS call `A.B.c` names when `A` is an import
+ * binding (imp_keys/imp_vals) to a Module or Folder: every inner segment must
+ * be a namespace re-export (`export * as B`) and the last a definition, each
+ * step decided by cbm_pipeline_ts_reexport_target. NULL for any other
+ * language, binding or spelling, and whenever a step is undecided. Used by
+ * both call passes after name resolution comes back empty, so they agree. */
+const cbm_gbuf_node_t *cbm_pipeline_ts_module_path_target(const cbm_gbuf_t *gbuf,
+                                                          const char *project, CBMLanguage lang,
+                                                          const char *callee, const char **imp_keys,
+                                                          const char **imp_vals, int imp_count);
+
+/* The Function a JS/TS call `tx.k()` reaches when tx is a top-level
+ * `const tx = { k: fn }` ("ts_object_refs" on its File node): the module's own
+ * tx (no import binds the name), a named import of it (renamed or through a
+ * barrel), or `ns.tx.k()` through namespace re-exports. fn must be a Function
+ * the same module declares. An LSP answer (`lsp_qn`, NULL for none) stands
+ * unless it is `<module>.k`, the same-named function a name guess finds. NULL
+ * otherwise. Both call passes ask it first, so they agree. */
+const cbm_gbuf_node_t *cbm_pipeline_ts_object_ref_call(const cbm_gbuf_t *gbuf, const char *project,
+                                                       CBMLanguage lang, const char *module_qn,
+                                                       const char *callee,
+                                                       const CBMImportArray *imports,
+                                                       const char **imp_keys, const char **imp_vals,
+                                                       int imp_count, const char *lsp_qn);
+
+/* The Function or Class `m.fn()` names on `const m = await import('./x')`
+ * when x only re-exports fn: `module_member` is the resolver's
+ * "<module_qn>.fn" (cbm_pipeline_ts_dynamic_module_member), followed through
+ * x's re-exports by cbm_pipeline_ts_reexport_target, exactly or not at all.
+ * NULL for any other language or when a step is undecided. */
+const cbm_gbuf_node_t *cbm_pipeline_ts_dynamic_import_target(const cbm_gbuf_t *gbuf,
+                                                             const char *project, CBMLanguage lang,
+                                                             const char *module_member);
+
+/* The graph node whose QN is cbm_pipeline_fqn_compute(project, rel_path, name), or NULL. */
+const cbm_gbuf_node_t *cbm_pipeline_find_by_computed_qn(const cbm_gbuf_t *gbuf, const char *project,
+                                                        const char *rel_path, const char *name);
+
+/* The import-map target for `local` in a JS/TS file: the module that DEFINES
+ * it when `import { local } from` names a barrel that only re-exports it under
+ * the same name; the DEFINITION itself for `import { A as local }` (directly
+ * or through a barrel) and for `import local from` (the declaration the
+ * module default-exports, its "ts_default"), since a module QN plus the local
+ * name names nothing -- but only when that definition is a Function or a
+ * Class, as an object keeps the module binding for its member calls; else
+ * `target` unchanged (every other language, namespace imports, and a chain
+ * that cannot be followed). */
+const cbm_gbuf_node_t *cbm_pipeline_ts_import_definer(const cbm_gbuf_t *gbuf, const char *project,
+                                                      CBMLanguage lang, const CBMFileResult *result,
+                                                      const char *local,
+                                                      const cbm_gbuf_node_t *target);
+
 /* PHP binding arrays borrow current result and graph strings. Free before
  * releasing/reloading the result; never cache this state across files. */
 typedef CBMPHPImportBindings cbm_php_vendor_names_t;
@@ -1089,6 +1166,78 @@ bool cbm_python_import_binding_contradicts(const CBMImportArray *imports, const 
                                            const char *resolved_qn, const cbm_gbuf_t *gbuf,
                                            const char *project_name, const char *rel_path);
 
+/* JS/TS twin of the #2127 call gate: true when, in an ES module (the file has
+ * an import), the callee's root identifier is bound by no import or only by
+ * imports that never materialized as IMPORTS edges (packages), and
+ * `resolved_qn` lies outside `module_qn` -- the binding then excludes every
+ * other project module's symbol. False for other languages, script files,
+ * `this`/`super` roots and project-import bindings, including an import whose
+ * specifier is in-tree by cbm_import_specifier_in_tree (`indexed_packages` =
+ * the pipeline package map; NULL = the shape test only). Paired with
+ * cbm_name_guess_strategy at both resolver call sites. */
+bool cbm_js_ts_binding_excludes_target(CBMLanguage lang, const CBMImportArray *imports,
+                                       const char *callee_name, const char *resolved_qn,
+                                       const char *module_qn, const cbm_gbuf_t *gbuf,
+                                       const char *project_name, const char *rel_path,
+                                       const CBMHashTable *indexed_packages);
+
+/* JS/TS: true when a name guess or same_module match lands on a node the
+ * call's shape cannot reach -- a bare call onto a Method, or any call onto an
+ * enum member. Judged on the found target node, never for lsp_* or
+ * import_map* strategies. OR-ed into drop_plain_call at both resolver sites. */
+bool cbm_js_ts_call_shape_excludes_target(CBMLanguage lang, const char *callee_name,
+                                          const char *strategy, const cbm_gbuf_node_t *target,
+                                          const cbm_gbuf_t *gbuf);
+
+/* JS/TS: true when a same_module match is for a member call whose root
+ * identifier is bound only by package imports (never materialized as IMPORTS
+ * edges) -- `chalk.dim()` cannot reach this file's own `dim`. OR-ed into the
+ * suppression chain at both resolver call sites. */
+bool cbm_js_ts_package_root_excludes_same_module(CBMLanguage lang, const CBMImportArray *imports,
+                                                 const char *callee_name, const char *strategy,
+                                                 const cbm_gbuf_t *gbuf, const char *project_name,
+                                                 const char *rel_path);
+
+/* JS/TS: true when a same_module match is for a BARE call whose name this file
+ * imports -- a module cannot also declare it, so the match is a literal's
+ * property or a nested function. OR-ed into the suppression chain at both
+ * resolver call sites. */
+bool cbm_js_ts_import_bound_excludes_same_module(CBMLanguage lang, const CBMImportArray *imports,
+                                                 const char *callee_name, const char *strategy);
+
+/* JS/TS: true when an import_map_suffix match for a member call on a NAMED
+ * import does not run through the imported binding (the QN must end
+ * `.<member>.<rest>`) and the binding is not defined in the target's own file,
+ * i.e. the suffix scan picked a same-named method in a sibling file of the
+ * imported folder. Also true for ANY import_map_suffix match of `ns.name()` on
+ * a namespace import (`import * as ns`): such a call is answered by the exact
+ * re-export walk first (cbm_js_ts_namespace_suffix_pending), so a suffix match
+ * still standing here is one the walk could not confirm. OR-ed into both
+ * resolver gates. */
+bool cbm_js_ts_named_import_suffix_mismatch(CBMLanguage lang, const CBMImportArray *imports,
+                                            const char *callee_name, const char *strategy,
+                                            const char *target_qn, const cbm_gbuf_t *gbuf);
+
+/* JS/TS: true when `x.s()`, `x` a named or default import (`import { x as y }` too)
+ * whose definition is a Variable with an opaque value (extractor prop "ts_opaque":
+ * ts_value_is_opaque), was linked by the import map or the re-export walk to `M.s`,
+ * the defining module's own member. The import binds the VALUE, never the module
+ * (`export const logger = createLogger()`; `logger.info()` is not `function info()`).
+ * The suffix scan is NOT judged here: `import_map_suffix` passes this gate, so `x.s()`
+ * may still reach `M.Formatter.s`. OR-ed into both resolver gates. Index v59. */
+bool cbm_js_ts_opaque_value_import_mismatch(CBMLanguage lang, const CBMImportArray *imports,
+                                            const char *callee_name, const char *strategy,
+                                            const char *target_qn, const cbm_gbuf_t *gbuf,
+                                            const char *project);
+
+/* JS/TS: true when the registry answered `ns.name()` (one member, `ns` bound
+ * by a namespace import) with an import_map_suffix guess. Both call passes then
+ * run the exact re-export walk (cbm_pipeline_ts_module_path_target) and take
+ * its answer instead; when the walk is undecided (two `export *` definers, or
+ * the name is not exported), the suffix guess is refused by the gate above. */
+bool cbm_js_ts_namespace_suffix_pending(CBMLanguage lang, const CBMImportArray *imports,
+                                        const char *callee_name, const char *strategy);
+
 /* #1128: true when a JS/TS-family member call resolved by `same_module` only
  * through the lookup that drops its receiver (`resolved_qn` does not end in the
  * whole callee), while that receiver is bound to an import of the file
@@ -1116,6 +1265,22 @@ bool cbm_python_external_base_contradicts(CBMLanguage lang, const CBMImportArray
                                           const char *base_spelling, const char *base_qn,
                                           const cbm_gbuf_t *gbuf, const char *project_name,
                                           const char *rel_path);
+
+/* TS twin: true when `base` is the type a typed object literal's function names
+ * (extract_defs.c, cbm_ts_held_function -- a TS "Function" def with a
+ * base), the registry binds it by a short-name guess rather than through the
+ * file's imports or its own module, AND the file imports that name from a package
+ * (an import no IMPORTS edge materialized: `Provider` from @nestjs/common). The
+ * project type that shares the name is not it, and the INHERITS/IMPLEMENTS edge
+ * must be left out, or dispatch sends that project type's callers to the literal.
+ * A guess for a name a PROJECT import binds is kept: the sequential venue's import
+ * map can miss a relative import its IMPORTS edge records. Shared by
+ * pass_semantic.c and pass_parallel.c so the venues cannot diverge. */
+bool cbm_ts_literal_base_unbound(const cbm_registry_t *reg, CBMLanguage lang, const char *def_label,
+                                 const char *base, const char *module_qn, const char **imp_keys,
+                                 const char **imp_vals, int imp_count,
+                                 const CBMImportArray *imports, const cbm_gbuf_t *gbuf,
+                                 const char *project_name, const char *rel_path);
 
 /* Check if a file path is worth tracking for git history analysis. */
 bool cbm_is_trackable_file(const char *path);
@@ -1180,6 +1345,12 @@ const char *cbm_semantic_base_edge_type(const cbm_gbuf_node_t *base_node);
  * redefinition). Go is excluded: implicit satisfaction already covers it.
  * Returns edge count created. */
 int cbm_pipeline_override_explicit(cbm_pipeline_ctx_t *ctx);
+
+/* TS (serial tail, after the override pass): copies every CALLS edge into a
+ * member of a TS interface/type alias onto each Function that IMPLEMENTS/INHERITS
+ * the type and shares the member's name (a typed object literal's function).
+ * Strategy `lsp_ts_impl_dispatch`; existing edges are kept. Returns edges added. */
+int cbm_pipeline_ts_impl_dispatch(cbm_pipeline_ctx_t *ctx);
 
 /* ── Git diff helpers (pass_gitdiff.c) ───────────────────────────── */
 
@@ -1838,6 +2009,325 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      (pass_ansible.c). An external Chart is keyed by its publisher URL.
  *      An index built before holds none of them, so it rebuilds once on
  *      upgrade.
+ *  10: TS/JS node identities and links changed. A function a typed object
+ *      literal holds is `module.VAR.key` (was `module.key`; `module.VAR.key#impl`
+ *      when VAR is named like its type, so it never takes the interface member's
+ *      QN) and IMPLEMENTS /
+ *      INHERITS the literal's type, never a same-named project type when the
+ *      type comes from a package; calls into the type's member reach it as
+ *      CALLS {strategy:lsp_ts_impl_dispatch}. A class field holding an object
+ *      of functions is a Field node `Class.field` that DEFINES_METHOD them.
+ *      Calls in a class's helpers and fields are credited to their own owner,
+ *      and name-only guesses no longer bind calls to project symbols. An
+ *      index built before holds the old QNs and links for every unchanged
+ *      file, so it rebuilds once on upgrade.
+ *  11: TS node identities changed again. A function an object or list literal
+ *      holds, where a file-level variable holds the literal, is named
+ *      `module.VAR`, then one segment per enclosing object key (`.key`) and per
+ *      list element (`.<entry>`: the element's own `key`, `name`, `id`,
+ *      `label`, `code`, `slug`, `title` or `field` string, sanitized to
+ *      [A-Za-z0-9_-], else its position `_<i>`, and positional for every
+ *      element whose name another element shares), then its own key. Typed or
+ *      untyped: an untyped literal keeps `module.key` only inside a function,
+ *      beside a type or interface of the variable's name, or when the file
+ *      default-exports the variable. So `DRIFT_CHECKS: DriftCheck[]` holds
+ *      `module.DRIFT_CHECKS.roster-duplication.sampleSql` and its siblings, no
+ *      longer one merged `module.DRIFT_CHECKS.sampleSql`, and a call inside an
+ *      element's function is credited to that element. An intersection type
+ *      alias's object-type members are Methods of the alias. An index built
+ *      before holds the merged nodes, so it rebuilds once on upgrade.
+ *  12: A JS/TS import of a package (a bare specifier no manifest of the tree
+ *      and no tsconfig `paths` entry claims) no longer falls back to a project
+ *      symbol of a matching name, so `from "stripe"` or `from "next/headers"`
+ *      leaves no IMPORTS edge, and calls through it no CALLS edge, into a
+ *      test's same-named helper or mock. An index built before holds those
+ *      edges for every unchanged file, so it rebuilds once on upgrade.
+ *  13: The JS/TS name-binding guard also rules out a guessed call target that
+ *      a package value reaches through the project: re-exported by a helper,
+ *      held by a project variable, named by a parameter in `x.ts` whose test
+ *      sibling `x.test.ts` once read as the same module, or a global in a file
+ *      with an export but no import. Unchanged files keep the old CALLS edges,
+ *      so it rebuilds once on upgrade.
+ *  14: A JS/TS component made by a wrapper call (`const Button =
+ *      forwardRef((p, ref) => ...)`, `memo(...)`, on `React` too, and nested)
+ *      is Function `module.Button` instead of a Variable, so `<Button/>` links
+ *      to it and the calls in its body source to it. An index built before
+ *      holds the Variable and no such edges, so it rebuilds once on upgrade.
+ *  15: An ES re-export (`export { X } from './x'`, `export *`) records each
+ *      name it exports, and an import of X from that barrel resolves to the
+ *      module that defines X, so calls and `<X/>` through a barrel link. An
+ *      index built before has no re-export records, so it rebuilds once.
+ *  16: A JS/TS File node carries "ts_exports" (the names it exports
+ *      explicitly without declaring them), which shadow `export *`; and
+ *      `export { X } from './X'` keeps its re-export record through edge
+ *      dedup. An index built before has none of these, so it rebuilds once.
+ *  17: A renamed JS/TS import (`import { A as B }`, directly or through a
+ *      barrel) binds B to the definition A, so `B()` and `<B/>` link to A.
+ *      Unchanged files keep the unlinked calls, so it rebuilds once.
+ *  18: A JS/TS component declared as a non-exported top-level const links
+ *      from JSX in its own file (it was read as a shadowing local). It
+ *      rebuilds once.
+ *  19: A JS/TS File node carries "ts_default" (the declaration
+ *      `export default` names), so `import Y from` and `export { default as
+ *      Y } from` link to it. An index built before has none, so it rebuilds
+ *      once.
+ *  20: JSX of a component alias (`export const Dialog = Primitive.Root`, a
+ *      Variable) links to the alias, imported or in its own file. It
+ *      rebuilds once.
+ *  21: A JS/TS `import('<literal>')` is recorded (local `import(<spec>)`),
+ *      and `const m = await import(spec); m.fn()` links to the module's fn.
+ *      It rebuilds once.
+ *  22: An unannotated TS function returning an object literal publishes the
+ *      project-class members of that object as its return type, so
+ *      `const { service } = makeService(); service.fn()` links from another
+ *      file. It rebuilds once.
+ *  23: A quick refresh keeps the links through an unchanged file that
+ *      re-exports a plain import; a renamed import passed as a value
+ *      (`ds.map(fmt)`) links; the object a test factory returns is resolved
+ *      through the factory file's own imports (`.js`, barrels, path aliases)
+ *      and is no longer saved as the factory's declared return type; a
+ *      default export is never matched through `export *`; a script's
+ *      `import()` no longer makes it a module. Existing indexes keep the old
+ *      rows, so it rebuilds once.
+ *  24: JS/TS stop three wrong links: a bare call whose name the file imports
+ *      never binds to a same-file function; a member call on a named import
+ *      matched by suffix must run through the imported name (no sibling-file
+ *      method of the imported folder); a member call on a receiver whose type
+ *      is known and not a project type never binds to a same-file function or
+ *      a short-name guess. It rebuilds once.
+ *  25: JS/TS follow a namespace, named or default import a helper passes on,
+ *      and a dynamic import of a barrel; type a call on an exported instance
+ *      from its own file; credit calls in an object-literal arrow to the
+ *      arrow; mint a property's inline object-type members (`T.prop.member`)
+ *      and link calls to them; refuse an ambiguous namespace member matched
+ *      by suffix. Unchanged files keep the old rows, so it rebuilds once.
+ *  26: JS/TS decide `ns.name()` on a namespace import (`import * as ns`) by the
+ *      exact re-export walk instead of a folder-sibling guess: a private or
+ *      un-re-exported same-name function in a sibling no longer drops the link,
+ *      and a sub-folder `export *` chain or a same-named class method no longer
+ *      gets one; only a real `import * as` counts as a namespace import, and an
+ *      `export ... from "./x"` line binds no local `x` in either call pass. A field
+ *      of unknown type is typed only by its own minted object members, never by
+ *      a merged-namespace class of the same QN. It rebuilds once.
+ *  27: A NESTED key of a TS companion object (`const Api: Api = { users: { list } }`
+ *      beside `interface Api`) is fenced `Api.users.list#impl` like a direct key,
+ *      so it no longer fuses with the interface's inline member `Api.users.list`.
+ *      It rebuilds once.
+ *  28: A TS alias of a member-keeping utility type (`type Core = Omit<Deps, "x">`,
+ *      also Pick, Partial, Required, Readonly, NonNullable) is an alias of the
+ *      wrapped type in the file that declares the alias, so `core.member()` links
+ *      to `Deps.member` there. It rebuilds once.
+ *  29: Each grouped level of a TS inline object type (`db: { cronJobState: {
+ *      findUnique(): T } }`) is a Field node `T.db` / `T.db.cronJobState` that owns
+ *      its members by DEFINES_METHOD, a level with no function of its own is walked
+ *      when one sits deeper, and the resolver registers every level, so
+ *      `deps.db.cronJobState.findUnique()` links. It rebuilds once.
+ *  30: A TS subscript has a type: `m["k"]` reads member k, `MESSAGES[voice]` on a
+ *      `Record<K, V>` reads V and `xs[i]` on an array reads its element type (the
+ *      resolver had read the key from the wrong field, so every subscript was
+ *      unknown), and `MESSAGES.admin` on a Record reads V. It rebuilds once.
+ *  31: A member of a TS object type typed by a value's type (`alert: typeof
+ *      alertPerson`) is a Method, as an inline function-typed member is, so
+ *      `deps.alert()` links to it. It rebuilds once.
+ *  32: A TS bare call to a parameter, or a member call on a runtime global the
+ *      file never declares (`Notification.requestPermission()`), no longer links
+ *      to this module's same-named declaration. It rebuilds once.
+ *  33: A TS member typed by a named type (`lock: NmiKeyLock`), or a class field
+ *      with a type annotation and no function value, is a Method when its own
+ *      file calls it by name (`deps.lock()`, `this.keyLock()`). It rebuilds once.
+ *  34: That call must go through the member's own owner (`deps.lock()` with
+ *      `deps: Deps`, `this.keyLock()` in its class), so `console.log()` no longer
+ *      makes a `log: Logger` field a Method, and a level holding only such a member
+ *      is walked. A parameter's call refuses an import of its name too, a nearer
+ *      local shadows a parameter, and a JS default parameter counts. A barrel that
+ *      default-imports and star-re-exports one module binds its import. A CommonJS
+ *      `require` binding refuses a suffix match a folder defines twice. It
+ *      rebuilds once.
+ *  35: An owner typed by an intersection or by `Pick`/`Omit` (`deps: Deps & X`,
+ *      `deps: Pick<Deps, "lock">`) proves its members again, a lone arrow parameter
+ *      (`work => work()`) is the parameter and never the module's `work`, and a
+ *      side-effect `import "./x"` named like a later named import no longer stops
+ *      that import being judged. It rebuilds once.
+ *  36: A TS function expression is the caller of its own calls under its own name,
+ *      as the extractor names it (`return function inner() {}`, `const c = function
+ *      named() {}`, `{ k: function named() {} }`, a named callback), and an anonymous
+ *      one at file level is module code, so the typed calls inside them are no longer
+ *      dropped. It rebuilds once.
+ *  37: A static method called on an imported class (`import { Lk }`, `Lk.load()`)
+ *      resolves to the class's method, as it does in the class's own file, so its
+ *      return type reaches the result (`const a = await Lk.load(); a.get()`). It
+ *      rebuilds once.
+ *  38: An inline object type inside a TS intersection or union (`deps: Deps & {
+ *      audit: Pick<AuditService, "info"> }`, `{ audit: A } | null`) is read as a type,
+ *      so a call through its member (`deps.audit.info()`) reaches the member's type.
+ *      A union or intersection no longer splits inside braces or parentheses. It
+ *      rebuilds once.
+ *  39: A TS class's or interface's declared field types reach other files (class
+ *      field annotations, constructor parameter properties, interface properties), so
+ *      `this.security.x()` in a subclass in another file and `deps.sec.x()` with
+ *      `deps: Deps` imported link. A function's declared return type names the types
+ *      its file imports by their QN, so `g.helper().x()` with `helper(): Sec` (Sec
+ *      imported there) links too. It rebuilds once.
+ *  40: A TS interface or object-type field typed by a union holding one inline object
+ *      type (`expectedTotal: { toString(): string } | null`) mints that object's
+ *      function members (`Row.expectedTotal.toString`), and a call through the field
+ *      (`row.expectedTotal?.toString()`) lands on them. An indexed access type with a
+ *      string key (`v: Src["latitude"]`) reads that member's type. It rebuilds once.
+ *  41: A JS/TS File node carries "ts_export_locals" (the local name behind each
+ *      `export { x as X }` with no `from`), and the re-export walk follows X to the
+ *      declaration x, so `dal.court.delete()` through `export * as court` and
+ *      `export { deleteCourt as delete }` links to deleteCourt. It rebuilds once.
+ *  42: A TS `a ?? b` / `a || b` has the type of either side, as a ternary does
+ *      (it was typed as a number), so `const d = this.opt ?? new Svc(); d.x()` and
+ *      `(this.opt ?? new Svc()).x()` link. It rebuilds once.
+ *  43: A TS class decorator's arguments are walked by the resolver (module-level code,
+ *      or the enclosing function's), so a typed call in a NestJS provider factory
+ *      (`@Module({ providers: [{ useFactory: (s: Svc) => s.x() }] })`) links. It
+ *      rebuilds once.
+ *  44: A JS/TS File node carries "ts_object_refs" (holder, key, function) for each
+ *      top-level `const tx = { findMany: findManyTx }`, and `tx.findMany()` links to
+ *      findManyTx (same file, a named import, or `dal.tx.findMany()` through namespace
+ *      re-exports) instead of a same-named `findMany` of the module. It rebuilds once.
+ *  45: A TS `readonly T[]` / `ReadonlyArray<T>` keeps its element type, a generic
+ *      interface imported from another file (`r: Req<T>`) is found there, and
+ *      `Money.format()` beside an `interface Money` no longer links to the interface's
+ *      signature (a companion object's key wins). It rebuilds once.
+ *  46: React's `useRef<T>()` / `createRef<T>()` (imported, or `React.useRef`) hold a T
+ *      in `current` (useRef without a type argument: its initial value's type), so
+ *      `ref.current?.x()` links. It rebuilds once.
+ *  47: A TS property typed by a union holding a function type (`data: Input |
+ *      ((row: Row) => Input)`) is a Method of its interface when its file calls it
+ *      through its owner, so `args.data(before)` links. And a top-level TS
+ *      `const make = (async) () => { ...; return { svc }; }` infers its return as a
+ *      `function make()` does, so another file's `(await make()).svc.x()` links.
+ *      It rebuilds once.
+ *  48: A TS/TSX file whose parse has errors and holds an import() type in a call's
+ *      type arguments (`await importOriginal<typeof import('./x')>()`, which the
+ *      grammar misreads as a comparison) is parsed again with that keyword replaced
+ *      by a same-length identifier, so the statements its error recovery swallowed
+ *      (a later `import`, and every call that needed it) come back. And a class
+ *      loaded with `await import()` (`const { Svc } = await import('./svc')`, or
+ *      `new m.Svc()`) builds an instance of that class, so `s.run()` links; and
+ *      implicit-return inference no longer leaves its early unknowns in the walk's
+ *      memo (it runs before the module's own declarations are bound). It rebuilds
+ *      once.
+ *  49: A TS function called from another file with a union return (`useFilters():
+ *      Filters | null`) keeps that union, where the return text used to be split on
+ *      `|` into a tuple, so `useFilters()?.hue()` links. A file-level unexported
+ *      `const f = (): T => ...` is typed by its declared return in its own file. And
+ *      a member called through an unannotated alias of an annotated binding (`const
+ *      point = place.geometry?.location; point.lat()`, `const deps = given ?? x`)
+ *      proves that member callable, so it becomes a Method. A call through a cast
+ *      member (`(ports.list as Fn)(p)`) calls that member. And a JSX attribute's
+ *      arrow (`<Auto onPick={(v, place) => ...} />`) takes its parameter types from
+ *      the component's prop, as a call argument does; a destructured parameter
+ *      (`({ onPick }: Props)`) keeps its type in its function's own-file signature.
+ *      And a bare call to a JS/TS contextual keyword name (`as("owner")`, `of(1)`,
+ *      an imported `get(url)`) is no longer dropped as a keyword. It rebuilds once.
+ *  50: A TS variable annotated `ReturnType<typeof useThing>` has useThing's declared
+ *      return type, in its own file and in a file importing the variable, so
+ *      `latest.setScope()` links. And an unannotated function returning a class
+ *      instance (`const executorWith = (a) => new Executor(a)`) publishes that class,
+ *      so another file's `executorWith(x).execute()` links. And `Object.assign(target,
+ *      extra)` has target's type, so `Object.assign(moduleRef.get(Svc), { waiter })
+ *      .edit()` links. And Testing Library's `renderHook(() => useMaps())` holds the
+ *      hook's return in `result.current`, so `result.current.retry()` links. And an
+ *      arrow bound inside a function or a test callback with a declared return
+ *      (`const build = (): Outbox => new Outbox()`) types its calls, so
+ *      `build().claimBatch()` links. It rebuilds once.
+ *  51: A TS module loaded through a loader function (`const load = async () => await
+ *      import('./x')`, or `() => import('./x')`) is that module where the loader is
+ *      awaited, so `(await load()).fn()` and `const m = await load(); m.fn()` link to
+ *      the module's fn. It rebuilds once.
+ *  52: A zustand store (`const useX = create<State>()(...)`, `create` from 'zustand')
+ *      has `getState()` returning State, so `useX.getState().action()` links to
+ *      State's member, here and in a file importing useX; and a typed Variable read
+ *      off a loaded module (`const { useX } = await import('./store')`) keeps its
+ *      type. And a mock factory's forwarding arrow (`vi.mock('./f', () => ({ join:
+ *      (...a) => join(...a) }))`, `join` declared at the top of the file) gets no
+ *      node of its own, so its call links to the top-level `join`. It rebuilds once.
+ *  53: that holds wherever the forwarding arrow's literal sits (a local `const Api =
+ *      {...}` inside the factory, a nested `default: { coach: {...} }`), unless a
+ *      top-level variable holds the literal and names the arrow under itself. It
+ *      rebuilds once.
+ *  54: a class field typed as a function, alone or with `null`/`undefined`
+ *      (`clickListener: (() => void) | null = null`), is a Method wherever it is
+ *      called from; a field typed as a list of one class (`static instances:
+ *      Marker[]`) carries that type to other files; and an unannotated function
+ *      returning such a list (`const markers = () => Marker.instances`) publishes it,
+ *      so `markers()[0].clickListener?.()` in a test links. It rebuilds once.
+ *  55: a file-level variable declared with an inline object type, a list of one or
+ *      a cast to one (`const WRITES: Array<{ call: () => T }>`, `const cfg = x as {
+ *      redirects: () => T }`) owns that type's function members as Methods
+ *      `module.VAR.member`, so `action.call()` and `cfg.redirects()` link. It
+ *      rebuilds once.
+ *  56: a renamed import of an alias Variable (`import { calc as ui }` of `export
+ *      const calc = tryCalc`, marked `ts_alias` on the Variable) binds the Variable
+ *      itself, so `ui()` links to it; an object holder keeps the module binding.
+ *      It rebuilds once.
+ *  57: an EXPORTED file-level list of an inline object type (`export const
+ *      ROUTES: { load: () => T }[]`) types its elements as the owner too, in its
+ *      own file and in an importer, so `route.load()` links; and an incremental
+ *      refresh keeps a renamed alias import (`ts_alias` on the Variable proxy).
+ *      It rebuilds once.
+ *  58: a type read as text no longer counts the `>` of `=>` as a bracket, and a
+ *      comma inside a generic argument's object type, parameter list or tuple
+ *      splits nothing, so `Array<{ go: () => number }>` parses as a list of that
+ *      inline type. It rebuilds once.
+ *  59: a named import of a module Variable with an opaque value (a call, `new`,
+ *      `await`, a bare name; the extractor marks it "ts_opaque") is a value, never
+ *      the module, so `logger.info()` of `export const logger = createLogger()` no
+ *      longer links to that module's own `function info()`: the TS resolver fails
+ *      the module lookup closed, and both call passes refuse the import-map and
+ *      re-export answer (cbm_js_ts_opaque_value_import_mismatch). An object
+ *      literal is never opaque (its members are named after the module). It
+ *      rebuilds once.
+ *  60: a TS type alias's value reaches member lookups: an intersection alias
+ *      (`type Q = Deps & {...}`) embeds its named parts in its own file, and an
+ *      alias declared in another file (`type Core = Omit<Deps, "x">`, an
+ *      intersection, a bare name) crosses as its Type def's return text (extra
+ *      prop "ts_alias_value"), so `deps.merchantFor()` through `deps: Core` links.
+ *      It rebuilds once.
+ *  61: a destructured name gets its member's type: `for (const { guard } of rows)`
+ *      and a contextually typed callback's `({ guard }) => ...`; and `[...] as
+ *      const` keeps its expression's type, so `guard.verify()` links. It rebuilds
+ *      once.
+ *  64: wrong links closed. `x satisfies T` keeps x's own type. An intersection
+ *      part `Omit<A, "k">` / `Pick<A, "k">` keeps only its keys (embedded_keys),
+ *      and the alias's object parts all count, with their field types crossing
+ *      files. `ns.T` never resolves through a named import of T, it resolves in
+ *      ns. `for (const x of ...)` ends with the loop; a nested or untyped pattern
+ *      binds its names. A value is opaque unless it is a function, a class or an
+ *      object literal, or holds an object of functions; renamed and default
+ *      exports of it count. `<T>x` reads T. An alias of a class named like a stdlib
+ *      type crosses by QN. It rebuilds once.
+ *  65: `./x/index` reaches what `./x` names (fqn.c drops `index` from an index
+ *      file's QNs). It rebuilds once.
+ *  66: an object key holding a function by name carries the function's QN, and a
+ *      member call that misses as a method links through it. It rebuilds once.
+ *  67: a partial mock's real module (`importOriginal<typeof import("./x")>()`,
+ *      `vi.importActual`, `jest.requireActual`) has the module's type. It rebuilds
+ *      once.
+ *  68: a module named after its export keeps its name in a lookup; the stripped
+ *      form comes second. It rebuilds once.
+ *  69: a `describe.each` / `it.each` / `test.each` callback takes one row's cells.
+ *      It rebuilds once.
+ *  70: a key of a literal handed to a call is no match for what a call returns: a
+ *      call nothing types evaluates to a distinct unknown, and a member call on it
+ *      reports a sub-floor row both call passes refuse. It rebuilds once.
+ *  71: wrong links a review of 64..70 found. Through a call other than
+ *      `Object.freeze/seal/assign` and `new Proxy`, a literal counts as holding
+ *      functions only for an inline one. `./x/index` keeps `index` for a folder
+ *      `x/index/` with its own index file and no file `x/index.ts`. `logger.ts`
+ *      exporting an opaque `logger` is no module to `logger.info()`. A `.each` row
+ *      skips comments and stops at a spread or hole. A key's held function stands
+ *      only if no later spread, non-zero subscript or assignment can replace it,
+ *      and an imported or nested name is not this module's function. A literal
+ *      inside `Object.freeze(...)` is what the call returns, and one inside a list
+ *      or `<T>{...}` argument is not; a generic call holds its literal only for a
+ *      `use...` name; the opaque result survives `as any` and `: any`. `satisfies`
+ *      gives an unknown member T's type. It rebuilds once.
+ * Upstream's own numbering, merged in:
  *  10: combine the platform variants, stem disambiguation and infrastructure
  *      layers above with unresolved-call evidence capture and its candidate
  *      index. Both upstream version 9 and this branch's earlier version 9
@@ -1874,8 +2364,86 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      local.X; its reads IMPORTS {via: terragrunt} as a unit's
  *      (pass_terraform.c). An index built before holds none of them, so it
  *      rebuilds once on upgrade.
- * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 16 };
+ * The unresolved-call coverage threshold remains independent.
+ * This branch's numbering continues:
+ *  72: spent: a build used it before its batch was folded into 73, so no index may
+ *      carry it.
+ *  73: a function written inside a value with a declared type takes its parameters
+ *      from that type; a parameter's own annotation wins. `const { fn } = await
+ *      import("./m")` gives `fn` the module's function and signature, so a bare `fn()`
+ *      links the real function, not the file's Variable. It rebuilds once.
+ *  74: such a name that only the graph can follow (a default export, a barrel, a
+ *      rename) reaches its definition through a below-the-floor row that outweighs a
+ *      name match, at a bare call, a JSX tag and `new`. It rebuilds once.
+ *  75: spent: a dropped build used it, so no index may carry it.
+ *  76: `(f as Fn)()` and `(f satisfies Fn)()` record a call to `f`. It rebuilds once.
+ *  77: a cast that says something decides that call's type, `f` stays the callee, and
+ *      `<Fn>f` and `(f!)()` count. Cast-of-a-name is JS and TS only. It rebuilds once.
+ *  78: spent: a dropped build used it, so no index may carry it.
+ *  79: a key's function stands at a binding only if nothing can replace it (`const f
+ *      = o.go`, a destructure, `rows[1]`, holes in a pattern); a name assigned again
+ *      and a local beside a module name stop a name match, unless that local is itself
+ *      an arrow or function expression; a nested function of the name is called as
+ *      itself, not as the outer `await import` name. It rebuilds once.
+ *  80: spent: a dropped build used it, so no index may carry it.
+ *  81: a declared union's function counts only if every arm agrees on its parameters
+ *      and return; `this:`, a generic of this file, `(typeof x)[number]`, a global
+ *      name another file wrote, an exported value and a shorthand method inside a
+ *      function are read. It rebuilds once.
+ *  82: only the first argument of `new Proxy` is the value, in both the key list and
+ *      the opaque check, and a generic call holds its literal only for `useRef` and
+ *      `useState`. It rebuilds once.
+ *  83: a key the file writes over (`h.k =`, `h["k"] =`, `h[x] =`, `Object.assign`) is
+ *      no object ref, and the resolver reads the same spellings. A local `await
+ *      import` outweighs a static import of its name in both call passes. It rebuilds
+ *      once.
+ *  84: upstream merged: its index number is passed, and a build of the branch alone
+ *      can never read this generation as current. It rebuilds once.
+ *  85: a key written through `h!` is replaced in the resolver as in the extractor, and a
+ *      type from a module's same-named folder (`v.ts` reading `v/o2.ts`) is another
+ *      file's. It rebuilds once.
+ *  86: a generic of this file read without all its arguments takes each missing one's
+ *      default, else unknown, never a same-named import. It rebuilds once.
+ *  87: a replaced holder read through an alias, a destructure, a list element, a string
+ *      key or `?.` holds no function; a nested function or class nearer than an
+ *      `await import` name wins at a JSX tag and `new` too, and a nearer for-of or catch
+ *      binding beats a nested function. It rebuilds once.
+ *  88: an anonymous default export that is an opaque value (`export default new X()`,
+ *      `export default make()`) is the Variable `default`, so an importer's member call
+ *      is not the module's same-named function. It rebuilds once.
+ *  89: 85..88 merged onto upstream: a build of the branch alone (85..88) can never
+ *      read this generation as current. It rebuilds once.
+ *  90: a generic default that mentions another parameter anywhere (`Fn = (p: Item) =>
+ *      void`, `Item[]`, `Partial<Item>`) is unknown, never read through the imports. It
+ *      rebuilds once.
+ *  91: 90 merged onto upstream: a build of the branch alone (90) can never read this
+ *      generation as current. It rebuilds once.
+ *  92: a write and a read of one holder meet in one spelling (`cfg["hs"]`, `cfg?.hs` are
+ *      `cfg.hs`), so a key written in one spelling and called in the other no longer links
+ *      the value it replaced. It rebuilds once.
+ *  93: a shorthand method whose key a top-level declaration owns (`return { start() {} }`
+ *      beside `function start()`) gets no node, so its calls stay with the enclosing
+ *      caller instead of the real function; a `.js` factory's methods are walked under
+ *      their own QN as TS ones are. It rebuilds once.
+ *  94: a shadowed method or keyed arrow in a top-level literal the namers do not hold
+ *      (default-exported, beside a same-named type) is module code in the resolver too, so
+ *      its calls are no longer dropped; a written holder drops `!` and casts at every level
+ *      (`(cfg as any).hs.go = x`), and one with a computed key (`rows[i].run = x`) counts as
+ *      a write to every key under it (`rows.*`). It rebuilds once.
+ *  95: 92..94 merged onto upstream: a build of the branch alone (92..94) can never read
+ *      this generation as current. It rebuilds once.
+ *  96: merged onto a newer upstream main (its JS/TS bound-receiver gate on same_module
+ *      member calls, Java/Swift/Rust resolution changes). It rebuilds once.
+ *  97: a member call on a runtime global in a file that augments the globals
+ *      (`window.gtag()` beside `declare global`) keeps its same_module link past that
+ *      gate, as before the merge. It rebuilds once.
+ *  98: that exemption covers only a member the file's `declare global` declares on the
+ *      global's type (`localStorage.getItem()` beside a local `getItem` is refused
+ *      again), and Node's `global.x()` is a runtime-global call. It rebuilds once.
+ *  99: merged onto upstream main 559abf7a (its 14..16: config-file references,
+ *      Scala companion objects, Terragrunt stacks; the shared cross-file layer's
+ *      scoped answers). It rebuilds once. */
+enum { CBM_SEMANTIC_INDEX_VERSION = 99 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
@@ -2012,6 +2580,10 @@ int cbm_delta_build_decl_files(cbm_store_t *store, const char *project, CBMArena
 int cbm_delta_image_components(cbm_store_t *store, const char *project, CBMArena *a,
                                const char ***out);
 
+/* TS implementation dispatch drawn again over the patched staging graph
+ * (pipeline_delta.c; the rule is pass_semantic.c cbm_pipeline_ts_impl_dispatch's).
+ * 0 on success. */
+int cbm_delta_ts_impl_dispatch(cbm_store_t *store, const char *project);
 /* Delete the project's `type` edges whose source node has label `label`;
  * returns how many, or -1 on failure. */
 int cbm_delta_drop_edges_from_label(cbm_store_t *store, const char *project, const char *type,

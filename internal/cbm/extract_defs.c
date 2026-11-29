@@ -8366,7 +8366,22 @@ static void extract_func_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec 
                 name_node = candidate_name;
         }
     }
+    /* `const Button = forwardRef((p, ref) => ...)`: the shared resolver has no
+     * source to read the wrapper's name, so the component arrow is named here
+     * (and in the call-scope twin, compute_func_qn). */
+    if (ts_node_is_null(name_node) &&
+        (ctx->language == CBM_LANG_JAVASCRIPT || ctx->language == CBM_LANG_TYPESCRIPT ||
+         ctx->language == CBM_LANG_TSX)) {
+        name_node = cbm_js_wrapped_component_name(node, ctx->source);
+    }
     if (ts_node_is_null(name_node)) {
+        return;
+    }
+    /* A mock factory's `{ joinFacility: (...a) => joinFacility(...a) }`: no node
+     * (cbm_js_pair_name_is_shadowed; compute_func_qn and the TS LSP agree). */
+    if ((ctx->language == CBM_LANG_JAVASCRIPT || ctx->language == CBM_LANG_TYPESCRIPT ||
+         ctx->language == CBM_LANG_TSX) &&
+        cbm_js_pair_name_is_shadowed(ctx->arena, node, ctx->source, ctx->language)) {
         return;
     }
 
@@ -8631,6 +8646,35 @@ static void extract_func_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec 
         def_set_global_names(a, &def, py_body_global_names(a, node, ctx->source));
     } else if (ctx->language == CBM_LANG_GO) {
         def_set_type_params(a, &def, go_type_param_names(a, node, ctx->source));
+    }
+
+    /* TS: a function a typed object literal holds names the type as its base, so
+     * the semantic pass links it and a call through the type's member reaches it
+     * (cbm_pipeline_ts_impl_dispatch). Held by a variable outside any class, it is
+     * `module.VAR<path>.key`, not `module.key`: the plain name merges it with a
+     * standalone function or an untyped literal's function of the same name in the
+     * file, and a list's elements would merge with each other (nine drift checks'
+     * `sampleSql` as one node); the merged node would implement the type and take
+     * every dispatched call. The call-scope extractor and the TS resolver name it
+     * through the same helper. */
+    CBMTsHeld held;
+    if (cbm_ts_held_function(a, node, ctx->source, ctx->language, &held)) {
+        bool typed = !ts_node_is_null(held.contract);
+        const char *contract = typed ? cbm_node_text(a, held.contract, ctx->source) : NULL;
+        const char **bases =
+            contract ? (const char **)cbm_arena_alloc(a, 2 * sizeof(const char *)) : NULL;
+        if (bases) {
+            bases[0] = contract;
+            bases[1] = NULL;
+            def.base_classes = bases;
+        }
+        char *var = ts_node_is_null(held.var) ? NULL : cbm_node_text(a, held.var, ctx->source);
+        if (var && var[0] && !ctx->enclosing_class_qn) {
+            def.qualified_name = cbm_arena_sprintf(
+                a, "%s%s.%s%s",
+                cbm_ts_held_holder_qn(a, ctx->module_qn, ctx->project, ctx->rel_path, var),
+                held.path, qn_name, held.fence);
+        }
     }
 
     // Rust: cfg-gated twins (#[cfg(windows)] fn f / #[cfg(not(windows))] fn f)
@@ -9847,6 +9891,135 @@ static void extract_py_field_types(CBMExtractCtx *ctx, TSNode class_node, const 
     }
 }
 
+/* ── TS declared field types (cross-file member chains) ──────────
+ * Exported as result->field_types, like Python's, so a class or interface used
+ * from another file still knows its fields' types: `this.security.recordIpFailure()`
+ * in a subclass, `deps.audit.error()` with `deps: Deps` imported. The per-file
+ * resolver reads the same fields from the AST (ts_lsp.c ast_sweep_shapes), but
+ * other files see only the extracted defs, which carried no field before.
+ * Declared types only: a class field annotation, a constructor parameter
+ * property (`constructor(protected security: Sec)`), an interface property. */
+static void ts_push_field_type(CBMExtractCtx *ctx, const char *class_qn, TSNode name_node,
+                               TSNode type_ann) {
+    if (ts_node_is_null(name_node) || ts_node_is_null(type_ann)) {
+        return;
+    }
+    const char *nk = ts_node_type(name_node);
+    if (strcmp(nk, "property_identifier") != 0 && strcmp(nk, "identifier") != 0) {
+        return; /* computed, string, number or #private names */
+    }
+    TSNode ty = ts_node_named_child(type_ann, 0);
+    if (ts_node_is_null(ty)) {
+        return;
+    }
+    char *name = cbm_node_text(ctx->arena, name_node, ctx->source);
+    char *text = cbm_node_text(ctx->arena, ty, ctx->source);
+    if (!name || !name[0] || !text || !text[0]) {
+        return;
+    }
+    CBMFieldType ft = {.class_qn = class_qn, .field_name = name, .type_text = text};
+    cbm_fieldtype_push(&ctx->result->field_types, ctx->arena, ft);
+}
+
+static bool ts_param_declares_property(TSNode p) {
+    uint32_t pc = ts_node_child_count(p);
+    for (uint32_t ci = 0; ci < pc; ci++) {
+        const char *ck = ts_node_type(ts_node_child(p, ci));
+        if (strcmp(ck, "accessibility_modifier") == 0 || strcmp(ck, "readonly") == 0 ||
+            strcmp(ck, "override_modifier") == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* The property types of an intersection alias's object parts (`Omit<B, "s"> & { s: New }`),
+ * which outrank its embedded parts in every file (index v64). */
+static void extract_ts_intersection_field_types(CBMExtractCtx *ctx, TSNode t, const char *alias_qn,
+                                                int depth) {
+    if (ts_node_is_null(t) || depth > 8) {
+        return;
+    }
+    const char *k = ts_node_type(t);
+    if (strcmp(k, "intersection_type") != 0 && strcmp(k, "parenthesized_type") != 0 &&
+        strcmp(k, "object_type") != 0) {
+        return;
+    }
+    bool object = strcmp(k, "object_type") == 0;
+    uint32_t n = ts_node_named_child_count(t);
+    for (uint32_t i = 0; i < n; i++) {
+        TSNode c = ts_node_named_child(t, i);
+        if (!object) {
+            extract_ts_intersection_field_types(ctx, c, alias_qn, depth + 1);
+        } else if (strcmp(ts_node_type(c), "property_signature") == 0) {
+            ts_push_field_type(ctx, alias_qn, ts_node_child_by_field_name(c, TS_FIELD("name")),
+                               ts_node_child_by_field_name(c, TS_FIELD("type")));
+        }
+    }
+}
+
+static void extract_ts_field_types(CBMExtractCtx *ctx, TSNode class_node, const char *class_qn) {
+    const char *ck = ts_node_type(class_node);
+    if (strcmp(ck, "type_alias_declaration") == 0) {
+        TSNode value = ts_node_child_by_field_name(class_node, TS_FIELD("value"));
+        while (!ts_node_is_null(value) && strcmp(ts_node_type(value), "parenthesized_type") == 0 &&
+               ts_node_named_child_count(value) == 1) {
+            value = ts_node_named_child(value, 0);
+        }
+        if (!ts_node_is_null(value) && strcmp(ts_node_type(value), "intersection_type") == 0) {
+            extract_ts_intersection_field_types(ctx, value, class_qn, 0);
+        }
+        return;
+    }
+    bool is_iface = strcmp(ck, "interface_declaration") == 0;
+    if (!is_iface && strcmp(ck, "class_declaration") != 0 &&
+        strcmp(ck, "abstract_class_declaration") != 0 && strcmp(ck, "class") != 0) {
+        return;
+    }
+    TSNode body = ts_node_child_by_field_name(class_node, TS_FIELD("body"));
+    if (ts_node_is_null(body)) {
+        return;
+    }
+    uint32_t count = ts_node_named_child_count(body);
+    for (uint32_t i = 0; i < count; i++) {
+        TSNode m = ts_node_named_child(body, i);
+        const char *mk = ts_node_type(m);
+        if ((!is_iface && strcmp(mk, "public_field_definition") == 0) ||
+            (is_iface && strcmp(mk, "property_signature") == 0)) {
+            TSNode value = ts_node_child_by_field_name(m, TS_FIELD("value"));
+            if (!ts_node_is_null(value) &&
+                (strcmp(ts_node_type(value), "arrow_function") == 0 ||
+                 strcmp(ts_node_type(value), "function_expression") == 0 ||
+                 strcmp(ts_node_type(value), "function") == 0)) {
+                continue; /* a field holding a function it defines is a Method */
+            }
+            ts_push_field_type(ctx, class_qn, ts_node_child_by_field_name(m, TS_FIELD("name")),
+                               ts_node_child_by_field_name(m, TS_FIELD("type")));
+            continue;
+        }
+        if (is_iface || strcmp(mk, "method_definition") != 0) {
+            continue;
+        }
+        TSNode mname = ts_node_child_by_field_name(m, TS_FIELD("name"));
+        char *mn = ts_node_is_null(mname) ? NULL : cbm_node_text(ctx->arena, mname, ctx->source);
+        if (!mn || strcmp(mn, "constructor") != 0) {
+            continue;
+        }
+        TSNode params = ts_node_child_by_field_name(m, TS_FIELD("parameters"));
+        uint32_t pn = ts_node_is_null(params) ? 0 : ts_node_named_child_count(params);
+        for (uint32_t pi = 0; pi < pn; pi++) {
+            TSNode p = ts_node_named_child(params, pi);
+            const char *pk = ts_node_type(p);
+            if ((strcmp(pk, "required_parameter") != 0 && strcmp(pk, "optional_parameter") != 0) ||
+                !ts_param_declares_property(p)) {
+                continue;
+            }
+            ts_push_field_type(ctx, class_qn, ts_node_child_by_field_name(p, TS_FIELD("pattern")),
+                               ts_node_child_by_field_name(p, TS_FIELD("type")));
+        }
+    }
+}
+
 /* Name of a C# namespace declaration node (block or file-scoped), or NULL. */
 static const char *cs_namespace_decl_name(CBMArena *a, TSNode ns, const char *source) {
     TSNode nm = ts_node_child_by_field_name(ns, TS_FIELD("name"));
@@ -10308,6 +10481,400 @@ static void extract_class_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec
     emit_class_def(ctx, node, spec, kind, name);
 }
 
+/* The named and generic parts of a TS intersection, joined by ` & ` onto *acc. */
+static void ts_alias_value_parts(CBMArena *a, TSNode t, const char *source, char **acc, int depth) {
+    if (ts_node_is_null(t) || depth > 8) {
+        return;
+    }
+    const char *k = ts_node_type(t);
+    if (strcmp(k, "intersection_type") == 0 || strcmp(k, "parenthesized_type") == 0) {
+        uint32_t n = ts_node_named_child_count(t);
+        for (uint32_t i = 0; i < n; i++) {
+            ts_alias_value_parts(a, ts_node_named_child(t, i), source, acc, depth + 1);
+        }
+        return;
+    }
+    if (strcmp(k, "type_identifier") != 0 && strcmp(k, "nested_type_identifier") != 0 &&
+        strcmp(k, "generic_type") != 0) {
+        return;
+    }
+    char *txt = cbm_node_text(a, t, source);
+    if (!txt || !txt[0]) {
+        return;
+    }
+    *acc = *acc ? cbm_arena_sprintf(a, "%s & %s", *acc, txt) : txt;
+}
+
+/* A TS type alias's value as another file needs it (index v60): a named type
+ * (`Base`, `ns.Base`), a generic (`Omit<Deps, "x">`), or the named and generic
+ * parts of an intersection joined by ` & ` after a leading `&:` (its object-type
+ * parts are minted as `Alias.member` already). The mark keeps a one-part
+ * intersection (`Omit<Svc, "geo"> & { geo(): T }`) an EMBEDDING: read as an alias of
+ * Svc, the alias's own `geo` would be Svc's private one. NULL for any other value,
+ * and for a generic alias (`type Box<T> = ...`), whose value names its own
+ * parameters. Carried as the extra prop ts_alias_value; the TS cross registrars read
+ * it (ts_register_alias_def). */
+static const char *ts_alias_value_text(CBMArena *a, TSNode node, const char *source) {
+    if (!ts_node_is_null(ts_node_child_by_field_name(node, TS_FIELD("type_parameters")))) {
+        return NULL;
+    }
+    TSNode val = ts_node_child_by_field_name(node, TS_FIELD("value"));
+    if (ts_node_is_null(val)) {
+        return NULL;
+    }
+    /* `type P = (A & B)`: the parentheses say nothing (index v64). */
+    while (strcmp(ts_node_type(val), "parenthesized_type") == 0 &&
+           ts_node_named_child_count(val) == 1) {
+        val = ts_node_named_child(val, 0);
+    }
+    char *acc = NULL;
+    ts_alias_value_parts(a, val, source, &acc, 0);
+    if (acc && strcmp(ts_node_type(val), "intersection_type") == 0) {
+        return cbm_arena_sprintf(a, "&:%s", acc);
+    }
+    return acc;
+}
+
+/* True when an object literal holds a function under a key: `{ go() {} }`, `{ go: () => 1 }`,
+ * `{ go }`, `{ go: fn }`. Those are the members the extractor names after the module. With
+ * `inline_only` a bare name does not count: `{ connection }` handed to a constructor is
+ * configuration, however its key is spelled (index v71). Walks with a cursor: indexed child
+ * access is quadratic on a wide literal. */
+static bool ts_object_holds_function(TSNode obj, bool inline_only) {
+    bool found = false;
+    TSTreeCursor cur = ts_tree_cursor_new(obj);
+    if (ts_tree_cursor_goto_first_child(&cur)) {
+        do {
+            TSNode m = ts_tree_cursor_current_node(&cur);
+            const char *k = ts_node_type(m);
+            if (strcmp(k, "method_definition") == 0) {
+                found = true;
+            } else if (strcmp(k, "shorthand_property_identifier") == 0) {
+                found = !inline_only;
+            } else if (strcmp(k, "pair") == 0) {
+                TSNode v = ts_node_child_by_field_name(m, TS_FIELD("value"));
+                const char *vk = ts_node_is_null(v) ? "" : ts_node_type(v);
+                found = strcmp(vk, "arrow_function") == 0 ||
+                        strcmp(vk, "function_expression") == 0 || strcmp(vk, "function") == 0 ||
+                        (!inline_only && strcmp(vk, "identifier") == 0);
+            }
+        } while (!found && ts_tree_cursor_goto_next_sibling(&cur));
+    }
+    ts_tree_cursor_delete(&cur);
+    return found;
+}
+
+/* True for the calls whose value IS their literal: `Object.freeze(x)`, `Object.seal(x)`,
+ * `Object.assign(a, x)`, `new Proxy(x, h)`. */
+static bool ts_call_keeps_its_literal(CBMExtractCtx *ctx, TSNode n) {
+    if (strcmp(ts_node_type(n), "new_expression") == 0) {
+        TSNode c = ts_node_child_by_field_name(n, TS_FIELD("constructor"));
+        char *t = ts_node_is_null(c) ? NULL : cbm_node_text(ctx->arena, c, ctx->source);
+        return t && strcmp(t, "Proxy") == 0;
+    }
+    TSNode f = ts_node_child_by_field_name(n, TS_FIELD("function"));
+    char *t = ts_node_is_null(f) ? NULL : cbm_node_text(ctx->arena, f, ctx->source);
+    return t && (strcmp(t, "Object.freeze") == 0 || strcmp(t, "Object.seal") == 0 ||
+                 strcmp(t, "Object.assign") == 0);
+}
+
+/* True when `n` holds, outside any function, an object literal of functions:
+ * `Object.freeze({ go() {} })`, `new Proxy({ go() {} }, h)`. A value built around a
+ * literal keeps the literal's members. Through any other call a bare name is an option,
+ * not a member (`new Queue("mail", { connection })`), so only an inline function counts
+ * there (index v71). */
+static bool ts_value_holds_object_of_functions(CBMExtractCtx *ctx, TSNode n, int depth,
+                                               bool inline_only) {
+    if (ts_node_is_null(n) || depth > 6) {
+        return false;
+    }
+    const char *k = ts_node_type(n);
+    if (strcmp(k, "object") == 0) {
+        return ts_object_holds_function(n, inline_only);
+    }
+    if (strcmp(k, "arrow_function") == 0 || strcmp(k, "function_expression") == 0 ||
+        strcmp(k, "function") == 0) {
+        return false;
+    }
+    if ((strcmp(k, "call_expression") == 0 || strcmp(k, "new_expression") == 0) &&
+        !ts_call_keeps_its_literal(ctx, n)) {
+        inline_only = true;
+    } else if (strcmp(k, "new_expression") == 0) {
+        /* `new Proxy(x, h)` is x: h's traps are not members of the value. */
+        TSNode args = ts_node_child_by_field_name(n, TS_FIELD("arguments"));
+        uint32_t count = ts_node_is_null(args) ? 0 : ts_node_named_child_count(args);
+        for (uint32_t i = 0; i < count; i++) {
+            TSNode a = ts_node_named_child(args, i);
+            if (strcmp(ts_node_type(a), "comment") != 0) {
+                return ts_value_holds_object_of_functions(ctx, a, depth + 1, inline_only);
+            }
+        }
+        return false;
+    }
+    bool found = false;
+    TSTreeCursor cur = ts_tree_cursor_new(n);
+    if (ts_tree_cursor_goto_first_child(&cur)) {
+        do {
+            TSNode c = ts_tree_cursor_current_node(&cur);
+            found = ts_node_is_named(c) &&
+                    ts_value_holds_object_of_functions(ctx, c, depth + 1, inline_only);
+        } while (!found && ts_tree_cursor_goto_next_sibling(&cur));
+    }
+    ts_tree_cursor_delete(&cur);
+    return found;
+}
+
+/* `v` without its parentheses, casts and `!`: they change no value. */
+static TSNode ts_value_unwrapped(TSNode v) {
+    for (int i = 0; i < 8 && !ts_node_is_null(v); i++) {
+        const char *k = ts_node_type(v);
+        if (strcmp(k, "parenthesized_expression") == 0 || strcmp(k, "as_expression") == 0 ||
+            strcmp(k, "satisfies_expression") == 0 || strcmp(k, "non_null_expression") == 0) {
+            v = ts_node_named_child(v, 0);
+        } else if (strcmp(k, "type_assertion") == 0) {
+            uint32_t n = ts_node_named_child_count(v);
+            v = n > 0 ? ts_node_named_child(v, n - 1) : v;
+        } else {
+            break;
+        }
+    }
+    return v;
+}
+
+/* What a file's top level says about its names, read once per file: a Variable's value is
+ * judged for every Variable, and a scan per Variable is quadratic on a wide file. Sorted by
+ * name, then source order. */
+typedef struct {
+    const char *name;
+    const char *alias;    /* exported under this name; NULL: a declaration of `name` */
+    bool holds_functions; /* a declaration: `const name = {...}` of functions */
+    uint32_t order;
+} ts_value_row_t;
+
+typedef struct {
+    ts_value_row_t *rows;
+    uint32_t count;
+    uint32_t cap;
+} ts_value_index_t;
+
+static void ts_value_index_add(CBMArena *a, ts_value_index_t *ix, const char *name,
+                               const char *alias, bool holds_functions) {
+    if (ix->count == ix->cap) {
+        uint32_t cap = ix->cap ? ix->cap * 2 : 32;
+        ts_value_row_t *rows =
+            (ts_value_row_t *)cbm_arena_alloc(a, (size_t)cap * sizeof(ts_value_row_t));
+        if (!rows) {
+            return;
+        }
+        if (ix->count) {
+            memcpy(rows, ix->rows, (size_t)ix->count * sizeof(ts_value_row_t));
+        }
+        ix->rows = rows;
+        ix->cap = cap;
+    }
+    ix->rows[ix->count] = (ts_value_row_t){
+        .name = name, .alias = alias, .holds_functions = holds_functions, .order = ix->count};
+    ix->count++;
+}
+
+/* `export { x as y }`: each renamed specifier. */
+static void ts_value_index_clause(CBMArena *a, ts_value_index_t *ix, TSNode clause,
+                                  const char *source) {
+    TSTreeCursor cur = ts_tree_cursor_new(clause);
+    if (ts_tree_cursor_goto_first_child(&cur)) {
+        do {
+            TSNode sp = ts_tree_cursor_current_node(&cur);
+            TSNode nm = ts_node_child_by_field_name(sp, TS_FIELD("name"));
+            TSNode al = ts_node_child_by_field_name(sp, TS_FIELD("alias"));
+            char *ntxt = ts_node_is_null(nm) ? NULL : cbm_node_text(a, nm, source);
+            char *atxt = ts_node_is_null(al) ? NULL : cbm_node_text(a, al, source);
+            if (ntxt && atxt) {
+                ts_value_index_add(a, ix, ntxt, atxt, false);
+            }
+        } while (ts_tree_cursor_goto_next_sibling(&cur));
+    }
+    ts_tree_cursor_delete(&cur);
+}
+
+/* An `export` with no source: `export default x`, `export { x as y }`. */
+static void ts_value_index_export(CBMArena *a, ts_value_index_t *ix, TSNode st,
+                                  const char *source) {
+    TSNode dv = ts_node_child_by_field_name(st, TS_FIELD("value"));
+    if (!ts_node_is_null(dv) && strcmp(ts_node_type(dv), "identifier") == 0) {
+        char *txt = cbm_node_text(a, dv, source);
+        if (txt) {
+            ts_value_index_add(a, ix, txt, "default", false);
+        }
+    }
+    TSTreeCursor cur = ts_tree_cursor_new(st);
+    if (ts_tree_cursor_goto_first_child(&cur)) {
+        do {
+            TSNode clause = ts_tree_cursor_current_node(&cur);
+            if (strcmp(ts_node_type(clause), "export_clause") == 0) {
+                ts_value_index_clause(a, ix, clause, source);
+            }
+        } while (ts_tree_cursor_goto_next_sibling(&cur));
+    }
+    ts_tree_cursor_delete(&cur);
+}
+
+/* Each `name = value` of a top-level declaration. */
+static void ts_value_index_declaration(CBMArena *a, ts_value_index_t *ix, TSNode st,
+                                       const char *source) {
+    TSTreeCursor cur = ts_tree_cursor_new(st);
+    if (ts_tree_cursor_goto_first_child(&cur)) {
+        do {
+            TSNode decl = ts_tree_cursor_current_node(&cur);
+            if (strcmp(ts_node_type(decl), "variable_declarator") != 0) {
+                continue;
+            }
+            TSNode nm = ts_node_child_by_field_name(decl, TS_FIELD("name"));
+            char *txt = ts_node_is_null(nm) ? NULL : cbm_node_text(a, nm, source);
+            if (txt) {
+                TSNode val =
+                    ts_value_unwrapped(ts_node_child_by_field_name(decl, TS_FIELD("value")));
+                bool holds = !ts_node_is_null(val) && strcmp(ts_node_type(val), "object") == 0 &&
+                             ts_object_holds_function(val, false);
+                ts_value_index_add(a, ix, txt, NULL, holds);
+            }
+        } while (ts_tree_cursor_goto_next_sibling(&cur));
+    }
+    ts_tree_cursor_delete(&cur);
+}
+
+static int ts_value_row_cmp(const void *pa, const void *pb) {
+    const ts_value_row_t *x = (const ts_value_row_t *)pa;
+    const ts_value_row_t *y = (const ts_value_row_t *)pb;
+    int c = strcmp(x->name, y->name);
+    if (c != 0) {
+        return c;
+    }
+    return x->order < y->order ? -1 : x->order > y->order ? 1 : 0;
+}
+
+static ts_value_index_t *ts_value_index_of(CBMExtractCtx *ctx) {
+    if (ctx->ts_value_index) {
+        return (ts_value_index_t *)ctx->ts_value_index;
+    }
+    CBMArena *a = ctx->arena;
+    ts_value_index_t *ix = (ts_value_index_t *)cbm_arena_alloc(a, sizeof(ts_value_index_t));
+    if (!ix) {
+        return NULL;
+    }
+    memset(ix, 0, sizeof(*ix));
+    TSTreeCursor cur = ts_tree_cursor_new(ctx->root);
+    if (ts_tree_cursor_goto_first_child(&cur)) {
+        do {
+            TSNode st = ts_tree_cursor_current_node(&cur);
+            if (strcmp(ts_node_type(st), "export_statement") == 0) {
+                if (ts_node_is_null(ts_node_child_by_field_name(st, TS_FIELD("source")))) {
+                    ts_value_index_export(a, ix, st, ctx->source);
+                }
+                st = ts_node_child_by_field_name(st, TS_FIELD("declaration"));
+            }
+            if (!ts_node_is_null(st) && (strcmp(ts_node_type(st), "lexical_declaration") == 0 ||
+                                         strcmp(ts_node_type(st), "variable_declaration") == 0)) {
+                ts_value_index_declaration(a, ix, st, ctx->source);
+            }
+        } while (ts_tree_cursor_goto_next_sibling(&cur));
+    }
+    ts_tree_cursor_delete(&cur);
+    if (ix->count > 1) {
+        qsort(ix->rows, ix->count, sizeof(ts_value_row_t), ts_value_row_cmp);
+    }
+    ctx->ts_value_index = ix;
+    return ix;
+}
+
+/* The first row for `name`, or NULL. */
+static const ts_value_row_t *ts_value_index_first(const ts_value_index_t *ix, const char *name) {
+    uint32_t lo = 0;
+    uint32_t hi = ix ? ix->count : 0;
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2;
+        if (strcmp(ix->rows[mid].name, name) < 0) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return ix && lo < ix->count && strcmp(ix->rows[lo].name, name) == 0 ? &ix->rows[lo] : NULL;
+}
+
+/* True when `name` is a top-level `const name = {...}` of functions in this file. */
+static bool ts_name_is_object_of_functions(CBMExtractCtx *ctx, const char *name) {
+    const ts_value_index_t *ix = ts_value_index_of(ctx);
+    const ts_value_row_t *r = ts_value_index_first(ix, name);
+    for (; r && r < ix->rows + ix->count && strcmp(r->name, name) == 0; r++) {
+        if (!r->alias) {
+            return r->holds_functions;
+        }
+    }
+    return false;
+}
+
+/* A module Variable's value is OPAQUE (index v59) unless it is, past casts and parentheses,
+ * a function, a class or an object literal, or holds an object of functions (index v64: the
+ * two lists were the other way round, so `createLogger() as any` was not opaque and
+ * `Object.freeze({ go() {} })` was). A name is opaque unless it names such a literal. */
+static bool ts_value_is_opaque(CBMExtractCtx *ctx, TSNode value) {
+    TSNode v = ts_value_unwrapped(value);
+    if (ts_node_is_null(v)) {
+        return false;
+    }
+    const char *k = ts_node_type(v);
+    if (strcmp(k, "object") == 0 || strcmp(k, "arrow_function") == 0 ||
+        strcmp(k, "function_expression") == 0 || strcmp(k, "function") == 0 ||
+        strcmp(k, "class") == 0) {
+        return false;
+    }
+    if (strcmp(k, "identifier") == 0) {
+        char *txt = cbm_node_text(ctx->arena, v, ctx->source);
+        return !txt || !ts_name_is_object_of_functions(ctx, txt);
+    }
+    return !ts_value_holds_object_of_functions(ctx, v, 0, false);
+}
+
+/* The other names this file exports `name` under, "|" between (`export { x as y }`, `export
+ * default x`), or NULL. Another file's import sees the module only through those names. */
+static const char *ts_value_export_names(CBMExtractCtx *ctx, const char *name) {
+    const char *acc = NULL;
+    const ts_value_index_t *ix = ts_value_index_of(ctx);
+    const ts_value_row_t *r = ts_value_index_first(ix, name);
+    for (; r && r < ix->rows + ix->count && strcmp(r->name, name) == 0; r++) {
+        if (r->alias) {
+            acc = acc ? cbm_arena_sprintf(ctx->arena, "%s|%s", acc, r->alias) : r->alias;
+        }
+    }
+    return acc;
+}
+
+/* Adds "ts_opaque" (and "ts_opaque_names", when the value is exported under other names)
+ * to the Variable def's extra props, after any already there. */
+static void ts_mark_opaque_value(CBMExtractCtx *ctx, CBMDefinition *def) {
+    CBMArena *a = ctx->arena;
+    int have = 0;
+    while (def->extra_props && def->extra_props[have]) {
+        have++;
+    }
+    const char **kv = (const char **)cbm_arena_alloc(a, (size_t)(have + 5) * sizeof(char *));
+    if (!kv) {
+        return;
+    }
+    for (int i = 0; i < have; i++) {
+        kv[i] = def->extra_props[i];
+    }
+    kv[have++] = "ts_opaque";
+    kv[have++] = "1";
+    const char *names = def->name ? ts_value_export_names(ctx, def->name) : NULL;
+    if (names) {
+        kv[have++] = "ts_opaque_names";
+        kv[have++] = names;
+    }
+    kv[have] = NULL;
+    def->extra_props = kv;
+}
+
 /* The `include`/`prepend`/`extend` macros of a Ruby class/module body as
  * "<k>:<Const>" pairs joined by '|' (k = i, p, e), in source order; NULL when
  * there are none. Only constant arguments count (`extend self` is not one),
@@ -10508,6 +11075,17 @@ static void emit_class_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *s
     }
     def.decorators = extract_decorators(a, node, ctx->source, ctx->language, spec);
     def.docstring = extract_docstring(ctx, node, name);
+    if ((ctx->language == CBM_LANG_TYPESCRIPT || ctx->language == CBM_LANG_TSX) &&
+        strcmp(kind, "type_alias_declaration") == 0) {
+        const char *av = ts_alias_value_text(a, node, ctx->source);
+        const char **kv = av ? (const char **)cbm_arena_alloc(a, 3 * sizeof(char *)) : NULL;
+        if (kv) {
+            kv[0] = "ts_alias_value";
+            kv[1] = av;
+            kv[2] = NULL;
+            def.extra_props = kv;
+        }
+    }
     if (ctx->language == CBM_LANG_PYTHON) {
         def_set_type_params(a, &def, py_type_param_names(a, node, ctx->source));
         def_set_global_names(a, &def, py_body_global_names(a, node, ctx->source));
@@ -10550,6 +11128,9 @@ static void emit_class_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *s
 
     if (ctx->language == CBM_LANG_PYTHON) {
         extract_py_field_types(ctx, node, class_qn);
+    }
+    if (ctx->language == CBM_LANG_TYPESCRIPT || ctx->language == CBM_LANG_TSX) {
+        extract_ts_field_types(ctx, node, class_qn);
     }
 
     // C# 12 primary-constructor parameters: declared on the class line
@@ -11218,6 +11799,767 @@ static void extract_objc_impl_methods(CBMExtractCtx *ctx, TSNode impl_node, cons
     }
 }
 
+#define TS_NESTED_OBJECT_TYPE_DEPTH_MAX 8
+
+/* True when a property's type makes the property a Method of its object type: an inline
+ * function type (`setup: (ctx) => Promise<void>`), or the type of a value
+ * (`alert: typeof alertPerson`), which a deps object takes so tests can hand in a fake
+ * and which is the function it is built from. The Method is minted from this node, so a
+ * `typeof` member carries no signature or return type of its own. */
+static bool ts_type_member_is_function(TSNode t) {
+    const char *k = ts_node_type(t);
+    return strcmp(k, "function_type") == 0 || strcmp(k, "type_query") == 0;
+}
+
+/* A property's type names a type rather than spelling one out (`lock: NmiKeyLock`,
+ * `store: Store<T>`, `api: ns.Api`): whether that is a function type is decided where the
+ * type is declared, often another file, so the member's own file has to show it
+ * (ts_member_called_on). */
+static bool ts_type_is_reference(TSNode t) {
+    const char *k = ts_node_type(t);
+    return strcmp(k, "type_identifier") == 0 || strcmp(k, "generic_type") == 0 ||
+           strcmp(k, "nested_type_identifier") == 0;
+}
+
+typedef struct {
+    const char **keys; /* "Owner.path.member", sorted */
+    int count;
+} ts_member_calls_t;
+
+static int ts_cmp_cstr(const void *a, const void *b) {
+    return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+
+typedef struct {
+    const char **v;
+    int n;
+    int cap;
+} ts_strlist_t;
+
+static bool ts_strlist_push(CBMArena *a, ts_strlist_t *l, const char *s) {
+    if (!s || !s[0]) {
+        return true;
+    }
+    if (l->n == l->cap) {
+        int nc = l->cap ? l->cap * 2 : 32;
+        const char **nv = (const char **)cbm_arena_alloc(a, (size_t)nc * sizeof(*nv));
+        if (!nv) {
+            return false;
+        }
+        if (l->n) {
+            memcpy(nv, l->v, (size_t)l->n * sizeof(*nv));
+        }
+        l->v = nv;
+        l->cap = nc;
+    }
+    l->v[l->n++] = s;
+    return true;
+}
+
+#define TS_OWNER_TYPE_DEPTH_MAX 4
+
+/* The type names an annotation can stand for, as "var\x1fType" rows: `Deps`, `Repo<User>`
+ * (Repo), `ns.Deps` (Deps), each part of a union or an intersection (`Deps | undefined`,
+ * `Deps & Extra`), and the type a `Readonly`/`Required`/`Partial`/`NonNullable`/`Pick`/
+ * `Omit` wraps (its first type argument). */
+static void ts_owner_type_rows(CBMExtractCtx *ctx, CBMArena *a, TSNode t, const char *var,
+                               ts_strlist_t *rows, int depth) {
+    if (ts_node_is_null(t) || depth > TS_OWNER_TYPE_DEPTH_MAX) {
+        return;
+    }
+    const char *k = ts_node_type(t);
+    TSNode name = t;
+    if (strcmp(k, "union_type") == 0 || strcmp(k, "intersection_type") == 0 ||
+        strcmp(k, "parenthesized_type") == 0) {
+        uint32_t n = ts_node_named_child_count(t);
+        for (uint32_t i = 0; i < n; i++) {
+            ts_owner_type_rows(ctx, a, ts_node_named_child(t, i), var, rows, depth + 1);
+        }
+        return;
+    }
+    if (strcmp(k, "generic_type") == 0) {
+        name = ts_node_child_by_field_name(t, TS_FIELD("name"));
+        char *base = ts_node_is_null(name) ? NULL : cbm_node_text(a, name, ctx->source);
+        if (base && (strcmp(base, "Readonly") == 0 || strcmp(base, "Required") == 0 ||
+                     strcmp(base, "Partial") == 0 || strcmp(base, "NonNullable") == 0 ||
+                     strcmp(base, "Pick") == 0 || strcmp(base, "Omit") == 0)) {
+            TSNode args = ts_node_child_by_field_name(t, TS_FIELD("type_arguments"));
+            if (!ts_node_is_null(args) && ts_node_named_child_count(args) > 0) {
+                ts_owner_type_rows(ctx, a, ts_node_named_child(args, 0), var, rows, depth + 1);
+            }
+            return;
+        }
+        if (ts_node_is_null(name)) {
+            return;
+        }
+        k = ts_node_type(name);
+    }
+    if (strcmp(k, "nested_type_identifier") == 0) {
+        name = ts_node_child_by_field_name(name, TS_FIELD("name"));
+        if (ts_node_is_null(name)) {
+            return;
+        }
+        k = ts_node_type(name);
+    }
+    if (strcmp(k, "type_identifier") != 0) {
+        return;
+    }
+    char *tn = cbm_node_text(a, name, ctx->source);
+    if (tn && tn[0]) {
+        ts_strlist_push(a, rows, cbm_arena_sprintf(a, "%s\x1f%s", var, tn));
+    }
+}
+
+/* One annotated binding of this file (`deps: Deps` as a parameter, a variable or a class
+ * field, a constructor's `private readonly deps: Deps`): its owner-type rows. */
+static void ts_collect_owner_annotation(CBMExtractCtx *ctx, CBMArena *a, TSNode node,
+                                        ts_strlist_t *rows) {
+    const char *k = ts_node_type(node);
+    TSNode id;
+    if (strcmp(k, "required_parameter") == 0 || strcmp(k, "optional_parameter") == 0) {
+        id = ts_node_child_by_field_name(node, TS_FIELD("pattern"));
+    } else if (strcmp(k, "variable_declarator") == 0 || strcmp(k, "public_field_definition") == 0) {
+        id = ts_node_child_by_field_name(node, TS_FIELD("name"));
+    } else {
+        return;
+    }
+    if (ts_node_is_null(id) || (strcmp(ts_node_type(id), "identifier") != 0 &&
+                                strcmp(ts_node_type(id), "property_identifier") != 0)) {
+        return;
+    }
+    TSNode ann = ts_node_child_by_field_name(node, TS_FIELD("type"));
+    TSNode t = ts_node_is_null(ann) ? ann : ts_node_named_child(ann, 0);
+    char *var = ts_node_is_null(t) ? NULL : cbm_node_text(a, id, ctx->source);
+    if (var && var[0]) {
+        ts_owner_type_rows(ctx, a, t, var, rows, 0);
+    }
+}
+
+/* One unannotated binding of this file that reads a member chain of another binding
+ * (`const point = place.geometry?.location`, `const deps = given ?? productionDeps()`):
+ * an alias row "point\x1fplace\x1fgeometry.location" (path "" for the whole binding), so
+ * `point.lat()` is a call through `place`'s owner too (ts_member_calls). The left side of
+ * `??` / `||` is what the binding holds whenever it is not the fallback. Only a chain of
+ * plain identifiers rooted at an identifier counts. */
+static void ts_collect_owner_alias(CBMExtractCtx *ctx, CBMArena *a, TSNode node,
+                                   ts_strlist_t *aliases) {
+    if (strcmp(ts_node_type(node), "variable_declarator") != 0 ||
+        !ts_node_is_null(ts_node_child_by_field_name(node, TS_FIELD("type")))) {
+        return;
+    }
+    TSNode id = ts_node_child_by_field_name(node, TS_FIELD("name"));
+    TSNode v = ts_node_child_by_field_name(node, TS_FIELD("value"));
+    if (ts_node_is_null(id) || ts_node_is_null(v) || strcmp(ts_node_type(id), "identifier") != 0) {
+        return;
+    }
+    const char *path = "";
+    for (int hop = 0; hop < TS_NESTED_OBJECT_TYPE_DEPTH_MAX + 4 && !ts_node_is_null(v); hop++) {
+        const char *k = ts_node_type(v);
+        if (strcmp(k, "non_null_expression") == 0 || strcmp(k, "parenthesized_expression") == 0) {
+            v = ts_node_named_child_count(v) > 0 ? ts_node_named_child(v, 0) : (TSNode){0};
+            continue;
+        }
+        if (strcmp(k, "binary_expression") == 0 && !path[0]) {
+            TSNode op = ts_node_child_by_field_name(v, TS_FIELD("operator"));
+            const char *ok = ts_node_is_null(op) ? "" : ts_node_type(op);
+            if (strcmp(ok, "??") != 0 && strcmp(ok, "||") != 0) {
+                return;
+            }
+            v = ts_node_child_by_field_name(v, TS_FIELD("left"));
+            continue;
+        }
+        if (strcmp(k, "identifier") == 0) {
+            char *var = cbm_node_text(a, id, ctx->source);
+            char *root = cbm_node_text(a, v, ctx->source);
+            if (var && var[0] && root && root[0] && strcmp(var, root) != 0) {
+                ts_strlist_push(a, aliases,
+                                cbm_arena_sprintf(a, "%s\x1f%s\x1f%s", var, root, path));
+            }
+            return;
+        }
+        if (strcmp(k, "member_expression") != 0) {
+            return;
+        }
+        TSNode seg = ts_node_child_by_field_name(v, TS_FIELD("property"));
+        char *s = ts_node_is_null(seg) || strcmp(ts_node_type(seg), "property_identifier") != 0
+                      ? NULL
+                      : cbm_node_text(a, seg, ctx->source);
+        if (!s || !s[0]) {
+            return;
+        }
+        path = path[0] ? cbm_arena_sprintf(a, "%s.%s", s, path) : s;
+        v = ts_node_child_by_field_name(v, TS_FIELD("object"));
+    }
+}
+
+/* The name of the class whose body holds `node` (for `this`), or NULL. */
+static const char *ts_enclosing_class_name(CBMExtractCtx *ctx, CBMArena *a, TSNode node) {
+    for (TSNode p = ts_node_parent(node); !ts_node_is_null(p); p = ts_node_parent(p)) {
+        const char *k = ts_node_type(p);
+        if (strcmp(k, "class_declaration") == 0 || strcmp(k, "abstract_class_declaration") == 0 ||
+            strcmp(k, "class") == 0) {
+            TSNode nm = ts_node_child_by_field_name(p, TS_FIELD("name"));
+            return ts_node_is_null(nm) ? NULL : cbm_node_text(a, nm, ctx->source);
+        }
+    }
+    return NULL;
+}
+
+/* One member call's receiver as "root\x1fpath\x1fmember" (`deps.db.lock(...)` is
+ * deps / db / lock; `this.keyLock(...)` is this / "" / keyLock, and its class is
+ * `*cls`). Only a plain chain of identifiers counts; `a().b()` or `a[i].b()` gives NULL. */
+static const char *ts_member_call_row(CBMExtractCtx *ctx, CBMArena *a, TSNode call,
+                                      const char **cls) {
+    *cls = NULL;
+    TSNode fn = ts_node_child_by_field_name(call, TS_FIELD("function"));
+    if (ts_node_is_null(fn) || strcmp(ts_node_type(fn), "member_expression") != 0) {
+        return NULL;
+    }
+    TSNode prop = ts_node_child_by_field_name(fn, TS_FIELD("property"));
+    if (ts_node_is_null(prop) || strcmp(ts_node_type(prop), "property_identifier") != 0) {
+        return NULL;
+    }
+    char *member = cbm_node_text(a, prop, ctx->source);
+    if (!member || !member[0]) {
+        return NULL;
+    }
+    const char *path = "";
+    TSNode obj = ts_node_child_by_field_name(fn, TS_FIELD("object"));
+    for (int hop = 0; hop < TS_NESTED_OBJECT_TYPE_DEPTH_MAX + 2 && !ts_node_is_null(obj); hop++) {
+        const char *k = ts_node_type(obj);
+        if (strcmp(k, "non_null_expression") == 0 || strcmp(k, "parenthesized_expression") == 0) {
+            obj = ts_node_named_child_count(obj) > 0 ? ts_node_named_child(obj, 0) : (TSNode){0};
+            continue;
+        }
+        if (strcmp(k, "identifier") == 0 || strcmp(k, "this") == 0) {
+            const char *root = strcmp(k, "this") == 0 ? "this" : cbm_node_text(a, obj, ctx->source);
+            if (!root || !root[0]) {
+                return NULL;
+            }
+            if (strcmp(k, "this") == 0) {
+                *cls = ts_enclosing_class_name(ctx, a, call);
+            }
+            return cbm_arena_sprintf(a, "%s\x1f%s\x1f%s", root, path, member);
+        }
+        if (strcmp(k, "member_expression") != 0) {
+            return NULL;
+        }
+        TSNode seg = ts_node_child_by_field_name(obj, TS_FIELD("property"));
+        char *s = ts_node_is_null(seg) || strcmp(ts_node_type(seg), "property_identifier") != 0
+                      ? NULL
+                      : cbm_node_text(a, seg, ctx->source);
+        if (!s || !s[0]) {
+            return NULL;
+        }
+        path = path[0] ? cbm_arena_sprintf(a, "%s.%s", s, path) : s;
+        obj = ts_node_child_by_field_name(obj, TS_FIELD("object"));
+    }
+    return NULL;
+}
+
+/* The owner rows whose binding is `var` (rows sorted by "var\x1f"), as a [lo, hi) range. */
+static void ts_owner_rows_for(const ts_strlist_t *rows, const char *var, int *lo, int *hi) {
+    size_t vl = strlen(var);
+    int l = 0;
+    int h = rows->n;
+    while (l < h) {
+        int m = (l + h) / 2;
+        int c = strncmp(rows->v[m], var, vl);
+        if (c < 0 || (c == 0 && rows->v[m][vl] < '\x1f')) {
+            l = m + 1;
+        } else {
+            h = m;
+        }
+    }
+    *lo = l;
+    while (l < rows->n && strncmp(rows->v[l], var, vl) == 0 && rows->v[l][vl] == '\x1f') {
+        l++;
+    }
+    *hi = l;
+}
+
+static void ts_push_owner_key(CBMArena *a, ts_strlist_t *keys, const char *owner, const char *path,
+                              const char *member) {
+    ts_strlist_push(a, keys,
+                    path[0] ? cbm_arena_sprintf(a, "%s.%s.%s", owner, path, member)
+                            : cbm_arena_sprintf(a, "%s.%s", owner, member));
+}
+
+/* This file's member calls, each named by the owner it goes through, sorted, built once
+ * per file in scratch: `deps.db.lock(...)` with `deps: Deps` is "Deps.db.lock",
+ * `this.keyLock(...)` inside class C is "C.keyLock", and `this.deps.lock(...)` with a
+ * field `deps: Deps` is "Deps.lock". TypeScript compiles such a call only when that member
+ * is callable, so a member of this file whose owner path is here is a function whatever
+ * type it is declared with. A call through something else with the same member name
+ * (`console.log(...)` beside a `log: Logger` field) proves nothing about this member.
+ * The walk stops at the file's walk budget in visited nodes, so one file always yields
+ * one set, and the set is the file's alone, so the sequential and parallel passes and an
+ * incremental re-index all see the same Methods. */
+static const ts_member_calls_t *ts_member_calls(CBMExtractCtx *ctx) {
+    if (ctx->ts_member_calls) {
+        return (const ts_member_calls_t *)ctx->ts_member_calls;
+    }
+    CBMArena *a = ctx->scratch ? ctx->scratch : ctx->arena;
+    ts_member_calls_t *mc = (ts_member_calls_t *)cbm_arena_alloc(a, sizeof(*mc));
+    if (!mc || ts_node_is_null(ctx->root)) {
+        return NULL;
+    }
+    mc->keys = NULL;
+    mc->count = 0;
+    ts_strlist_t rows = {0};
+    ts_strlist_t aliases = {0}; /* "alias\x1froot\x1fpath" (ts_collect_owner_alias) */
+    ts_strlist_t calls = {0};
+    ts_strlist_t classes = {0}; /* the class of each call row, "" when not `this` */
+    uint32_t budget = ctx->walk_budget_nodes;
+    uint32_t visited = 0;
+    TSTreeCursor cur = ts_tree_cursor_new(ctx->root);
+    bool more = true;
+    while (more) {
+        TSNode node = ts_tree_cursor_current_node(&cur);
+        if (budget && ++visited > budget) {
+            break;
+        }
+        if (strcmp(ts_node_type(node), "call_expression") == 0) {
+            const char *cls = NULL;
+            const char *row = ts_member_call_row(ctx, a, node, &cls);
+            if (row && (!ts_strlist_push(a, &calls, row) ||
+                        !ts_strlist_push(a, &classes, cls && cls[0] ? cls : "-"))) {
+                break;
+            }
+        } else {
+            ts_collect_owner_annotation(ctx, a, node, &rows);
+            ts_collect_owner_alias(ctx, a, node, &aliases);
+        }
+        if (ts_tree_cursor_goto_first_child(&cur)) {
+            continue;
+        }
+        while (!ts_tree_cursor_goto_next_sibling(&cur)) {
+            if (!ts_tree_cursor_goto_parent(&cur)) {
+                more = false;
+                break;
+            }
+        }
+    }
+    ts_tree_cursor_delete(&cur);
+    if (rows.n > 1) {
+        qsort(rows.v, (size_t)rows.n, sizeof(*rows.v), ts_cmp_cstr);
+    }
+    if (aliases.n > 1) {
+        qsort(aliases.v, (size_t)aliases.n, sizeof(*aliases.v), ts_cmp_cstr);
+    }
+    ts_strlist_t keys = {0};
+    for (int i = 0; i < calls.n && i < classes.n; i++) {
+        /* root \x1f path \x1f member */
+        char *row = cbm_arena_sprintf(a, "%s", calls.v[i]);
+        char *s1 = row ? strchr(row, '\x1f') : NULL;
+        char *s2 = s1 ? strchr(s1 + 1, '\x1f') : NULL;
+        if (!s2) {
+            continue;
+        }
+        *s1 = '\0';
+        *s2 = '\0';
+        const char *root = row;
+        const char *path = s1 + 1;
+        const char *member = s2 + 1;
+        if (strcmp(root, "this") == 0) {
+            if (!path[0]) {
+                if (strcmp(classes.v[i], "-") != 0) {
+                    ts_push_owner_key(a, &keys, classes.v[i], "", member);
+                }
+                continue;
+            }
+            /* `this.deps.lock()`: the field `deps` is the binding. */
+            const char *dot = strchr(path, '.');
+            root = dot ? cbm_arena_sprintf(a, "%.*s", (int)(dot - path), path) : path;
+            path = dot ? dot + 1 : "";
+            if (!root) {
+                continue;
+            }
+        }
+        int lo = 0;
+        int hi = 0;
+        ts_owner_rows_for(&rows, root, &lo, &hi);
+        for (int r = lo; r < hi; r++) {
+            const char *owner = strchr(rows.v[r], '\x1f');
+            if (owner && owner[1]) {
+                ts_push_owner_key(a, &keys, owner + 1, path, member);
+            }
+        }
+        /* `point.lat()` with `const point = place.geometry?.location`: a call through
+         * `place`'s owner at `geometry.location.lat`. One alias hop. */
+        int alo = 0;
+        int ahi = 0;
+        ts_owner_rows_for(&aliases, root, &alo, &ahi);
+        for (int x = alo; x < ahi; x++) {
+            char *arow = cbm_arena_sprintf(a, "%s", aliases.v[x]);
+            char *t1 = arow ? strchr(arow, '\x1f') : NULL;
+            char *t2 = t1 ? strchr(t1 + 1, '\x1f') : NULL;
+            if (!t2) {
+                continue;
+            }
+            *t2 = '\0';
+            const char *aroot = t1 + 1;
+            const char *prefix = t2 + 1;
+            const char *full = !prefix[0] ? path
+                               : path[0]  ? cbm_arena_sprintf(a, "%s.%s", prefix, path)
+                                          : prefix;
+            if (!full) {
+                continue;
+            }
+            ts_owner_rows_for(&rows, aroot, &lo, &hi);
+            for (int r = lo; r < hi; r++) {
+                const char *owner = strchr(rows.v[r], '\x1f');
+                if (owner && owner[1]) {
+                    ts_push_owner_key(a, &keys, owner + 1, full, member);
+                }
+            }
+        }
+    }
+    if (keys.n > 1) {
+        qsort(keys.v, (size_t)keys.n, sizeof(*keys.v), ts_cmp_cstr);
+    }
+    mc->keys = keys.v;
+    mc->count = keys.n;
+    ctx->ts_member_calls = mc;
+    return mc;
+}
+
+/* True when this file calls the member `name` of the type (or type level, or class)
+ * `owner_qn` through that owner (ts_member_calls): some dot-boundary suffix of
+ * `owner_qn.name` is a recorded key, so `src.charge.ChargeDeps.lock` matches the call
+ * key "ChargeDeps.lock" and `src.charge.Deps.db.lock` matches "Deps.db.lock".
+ * Accepted limits: a key is named only by the root binding's own annotation (or `this`
+ * = the enclosing class), so a member declared on a base type (`interface ChargeDeps
+ * extends BaseDeps`, `class Impl extends Base` calling `this.keyLock()`), or reached
+ * through a named field type (`deps.db.lock()` with `db: Db`), is not proven here; nor
+ * is one called through an unannotated or destructured owner (`deps = defaults`,
+ * `{ lock }: Deps`). And the rows are file-wide by variable name, so two bindings
+ * named alike in different functions share their calls. */
+static bool ts_member_called_on(CBMExtractCtx *ctx, const char *owner_qn, TSNode name) {
+    const ts_member_calls_t *mc = ts_member_calls(ctx);
+    if (!mc || mc->count == 0 || !owner_qn) {
+        return false;
+    }
+    CBMArena *a = ctx->scratch ? ctx->scratch : ctx->arena;
+    char *t = cbm_node_text(a, name, ctx->source);
+    const char *full = t && t[0] ? cbm_arena_sprintf(a, "%s.%s", owner_qn, t) : NULL;
+    if (!full) {
+        return false;
+    }
+    for (const char *p = full; p && *p; p = strchr(p, '.')) {
+        if (*p == '.') {
+            p++;
+        }
+        const char *key = p;
+        if (strchr(key, '.') &&
+            bsearch(&key, mc->keys, (size_t)mc->count, sizeof(*mc->keys), ts_cmp_cstr) != NULL) {
+            return true;
+        }
+    }
+    return false;
+}
+
+#define TS_FIELD_UNION_DEPTH_MAX 8
+
+/* Object types inside a union, counted at any nesting (`A | B | C` parses as nested
+ * union_type nodes); `*found` keeps the first. */
+static int ts_union_object_types(TSNode t, TSNode *found, int depth) {
+    if (ts_node_is_null(t) || depth > TS_FIELD_UNION_DEPTH_MAX) {
+        return 0;
+    }
+    const char *k = ts_node_type(t);
+    if (strcmp(k, "object_type") == 0) {
+        if (ts_node_is_null(*found)) {
+            *found = t;
+        }
+        return 1;
+    }
+    if (strcmp(k, "union_type") != 0) {
+        return 0;
+    }
+    int n = 0;
+    uint32_t c = ts_node_named_child_count(t);
+    for (uint32_t i = 0; i < c; i++) {
+        n += ts_union_object_types(ts_node_named_child(t, i), found, depth + 1);
+    }
+    return n;
+}
+
+/* The object type a property is typed by: the type itself, or the ONE object type
+ * of a union (`expectedTotal: { toString(): string } | null`, `v: number | {
+ * toNumber(): number }`), whose members are the field's members whatever else the
+ * union allows. A null node for anything else, two object types included. */
+static TSNode ts_field_object_type(TSNode t) {
+    TSNode found = {0};
+    if (ts_node_is_null(t)) {
+        return found;
+    }
+    if (strcmp(ts_node_type(t), "object_type") == 0) {
+        return t;
+    }
+    if (strcmp(ts_node_type(t), "union_type") == 0 && ts_union_object_types(t, &found, 0) == 1) {
+        return found;
+    }
+    TSNode none = {0};
+    return none;
+}
+
+/* The function type inside a union (`Row | ((locked: Row) => Row)`), at any nesting,
+ * unwrapped from its parentheses: the first one, or a null node when there is none. */
+static TSNode ts_union_function_type(TSNode t, int depth) {
+    TSNode none = {0};
+    if (ts_node_is_null(t) || depth > TS_FIELD_UNION_DEPTH_MAX) {
+        return none;
+    }
+    const char *k = ts_node_type(t);
+    if (strcmp(k, "function_type") == 0) {
+        return t;
+    }
+    if (strcmp(k, "parenthesized_type") == 0) {
+        return ts_union_function_type(ts_node_named_child(t, 0), depth + 1);
+    }
+    if (strcmp(k, "union_type") != 0) {
+        return none;
+    }
+    uint32_t c = ts_node_named_child_count(t);
+    for (uint32_t i = 0; i < c; i++) {
+        TSNode r = ts_union_function_type(ts_node_named_child(t, i), depth + 1);
+        if (!ts_node_is_null(r)) {
+            return r;
+        }
+    }
+    return none;
+}
+
+/* The function type an annotation makes a member, alone or with only `null` /
+ * `undefined` beside it (`(() => void) | null`), unwrapped from its parentheses; a
+ * null node for anything else (a union with a value type, `Row | ((r: Row) => Row)`,
+ * stays the called-on rule's). */
+static TSNode ts_nullable_function_type(TSNode t, int depth) {
+    TSNode none = {0};
+    if (ts_node_is_null(t) || depth > TS_FIELD_UNION_DEPTH_MAX) {
+        return none;
+    }
+    const char *k = ts_node_type(t);
+    if (strcmp(k, "function_type") == 0) {
+        return t;
+    }
+    if (strcmp(k, "parenthesized_type") == 0) {
+        return ts_nullable_function_type(ts_node_named_child(t, 0), depth + 1);
+    }
+    if (strcmp(k, "union_type") != 0) {
+        return none;
+    }
+    TSNode found = {0};
+    uint32_t c = ts_node_named_child_count(t);
+    for (uint32_t i = 0; i < c; i++) {
+        TSNode m = ts_node_named_child(t, i);
+        const char *mk = ts_node_type(m);
+        if (strcmp(mk, "literal_type") == 0 && ts_node_named_child_count(m) == 1) {
+            const char *lk = ts_node_type(ts_node_named_child(m, 0));
+            if (strcmp(lk, "null") == 0 || strcmp(lk, "undefined") == 0) {
+                continue;
+            }
+        }
+        TSNode f = ts_nullable_function_type(m, depth + 1);
+        if (ts_node_is_null(f) || !ts_node_is_null(found)) {
+            return none;
+        }
+        found = f;
+    }
+    return found;
+}
+
+/* A property typed by a union holding a function type (`data: Prisma.MatchUpdateInput |
+ * ((locked: Match) => Prisma.MatchUpdateInput)`: a value, or a function that builds it)
+ * that this file calls through its owner (`args.data(before)` after a `typeof` check,
+ * ts_member_called_on): the union's function type, which the Method is minted from, so
+ * it carries that signature. A null node otherwise: a union the file never calls stays
+ * a plain property, as it may well be the value. */
+static TSNode ts_union_called_function(CBMExtractCtx *ctx, TSNode fn, const char *owner_qn,
+                                       TSNode name) {
+    TSNode none = {0};
+    if (ts_node_is_null(fn) || strcmp(ts_node_type(fn), "union_type") != 0) {
+        return none;
+    }
+    TSNode ft = ts_union_function_type(fn, 0);
+    if (ts_node_is_null(ft) || !ts_member_called_on(ctx, owner_qn, name)) {
+        return none;
+    }
+    return ft;
+}
+
+/* True when an object type holds a function member at `depth` or below, within the
+ * nesting cap: a method signature, a property whose type is a function type, or a
+ * property typed by a named type that this file calls through its owner
+ * (ts_member_called_on), with a plain identifier name, directly or inside a property
+ * typed by an inline object type, or a union holding one (`db: { cronJobState: {
+ * findUnique(): T } }` holds one two levels down). Exactly the members
+ * extract_ts_object_type_members_at would mint, so a level is walked only when it yields
+ * a Method. `level_qn` is the QN of `body`. */
+static bool ts_object_type_has_function_member(CBMExtractCtx *ctx, TSNode body,
+                                               const char *level_qn, int depth) {
+    uint32_t n = ts_node_named_child_count(body);
+    for (uint32_t i = 0; i < n; i++) {
+        TSNode m = ts_node_named_child(body, i);
+        TSNode name = ts_node_child_by_field_name(m, TS_FIELD("name"));
+        if (ts_node_is_null(name) || strcmp(ts_node_type(name), "property_identifier") != 0) {
+            continue;
+        }
+        if (strcmp(ts_node_type(m), "method_signature") == 0) {
+            return true;
+        }
+        if (strcmp(ts_node_type(m), "property_signature") == 0) {
+            TSNode ann = ts_node_child_by_field_name(m, TS_FIELD("type"));
+            TSNode fn = ts_node_is_null(ann) ? ann : ts_node_named_child(ann, 0);
+            if (ts_node_is_null(fn)) {
+                continue;
+            }
+            if (ts_type_member_is_function(fn)) {
+                return true;
+            }
+            if (ts_type_is_reference(fn) && ts_member_called_on(ctx, level_qn, name)) {
+                return true;
+            }
+            if (!ts_node_is_null(ts_union_called_function(ctx, fn, level_qn, name))) {
+                return true;
+            }
+            TSNode obj = ts_field_object_type(fn);
+            if (!ts_node_is_null(obj) && depth < TS_NESTED_OBJECT_TYPE_DEPTH_MAX) {
+                char *pname =
+                    cbm_node_text(ctx->scratch ? ctx->scratch : ctx->arena, name, ctx->source);
+                const char *sub = pname && pname[0] && level_qn
+                                      ? cbm_arena_sprintf(ctx->scratch ? ctx->scratch : ctx->arena,
+                                                          "%s.%s", level_qn, pname)
+                                      : NULL;
+                if (ts_object_type_has_function_member(ctx, obj, sub, depth + 1)) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+static void extract_ts_object_type_members_at(CBMExtractCtx *ctx, TSNode body, TSNode type_node,
+                                              const char *type_qn, const CBMLangSpec *spec,
+                                              int depth);
+
+/* The function members of one object type or interface body, each a Method `T.member`
+ * (see extract_ts_type_members). A property typed by an inline object type that holds
+ * functions (`cronJobState: { findUnique(args): Promise<Row> }`, the slice of a client
+ * a module takes so tests can hand in a fake) contributes its members as
+ * `T.cronJobState.findUnique`, at any depth (`T.db.cronJobState.findUnique`). Each
+ * such level is a Field node `T.cronJobState`, pushed before its members so their
+ * DEFINES_METHOD edges (parent_class) have an owner, exactly as a class field's object
+ * literal is (extract_class_methods). The TS resolver registers each level as a
+ * member-object type, the levels with no function of their own included, so
+ * `db.cronJobState.findUnique()` has a node to land on. */
+static void extract_ts_object_type_members(CBMExtractCtx *ctx, TSNode body, TSNode type_node,
+                                           const char *type_qn, const CBMLangSpec *spec) {
+    extract_ts_object_type_members_at(ctx, body, type_node, type_qn, spec, 0);
+}
+
+static void extract_ts_object_type_members_at(CBMExtractCtx *ctx, TSNode body, TSNode type_node,
+                                              const char *type_qn, const CBMLangSpec *spec,
+                                              int depth) {
+    uint32_t n = ts_node_named_child_count(body);
+    for (uint32_t i = 0; i < n; i++) {
+        TSNode m = ts_node_named_child(body, i);
+        TSNode name = ts_node_child_by_field_name(m, TS_FIELD("name"));
+        if (ts_node_is_null(name) || strcmp(ts_node_type(name), "property_identifier") != 0) {
+            continue;
+        }
+        if (strcmp(ts_node_type(m), "method_signature") == 0) {
+            push_method_def(ctx, m, type_node, type_qn, spec, name);
+        } else if (strcmp(ts_node_type(m), "property_signature") == 0) {
+            TSNode ann = ts_node_child_by_field_name(m, TS_FIELD("type"));
+            TSNode fn = ts_node_is_null(ann) ? ann : ts_node_named_child(ann, 0);
+            TSNode union_fn = ts_union_called_function(ctx, fn, type_qn, name);
+            if (!ts_node_is_null(fn) && ts_type_member_is_function(fn)) {
+                push_method_def(ctx, fn, type_node, type_qn, spec, name);
+            } else if (!ts_node_is_null(fn) && ts_type_is_reference(fn) &&
+                       ts_member_called_on(ctx, type_qn, name)) {
+                /* `lock: NmiKeyLock`, called through its owner in this file
+                 * (`deps.lock(k, work)` with `deps: ChargeDeps`). */
+                push_method_def(ctx, fn, type_node, type_qn, spec, name);
+            } else if (!ts_node_is_null(union_fn)) {
+                /* `data: Input | ((row: Row) => Input)`, called through its owner. */
+                push_method_def(ctx, union_fn, type_node, type_qn, spec, name);
+            } else if (!ts_node_is_null(ts_field_object_type(fn)) &&
+                       depth < TS_NESTED_OBJECT_TYPE_DEPTH_MAX) {
+                TSNode obj = ts_field_object_type(fn);
+                char *pname = cbm_node_text(ctx->arena, name, ctx->source);
+                const char *level_qn = pname && pname[0]
+                                           ? cbm_arena_sprintf(ctx->arena, "%s.%s", type_qn, pname)
+                                           : NULL;
+                if (level_qn && ts_object_type_has_function_member(ctx, obj, level_qn, depth + 1)) {
+                    CBMDefinition fdef;
+                    memset(&fdef, 0, sizeof(fdef));
+                    fdef.name = pname;
+                    fdef.qualified_name = level_qn;
+                    fdef.label = "Field";
+                    fdef.file_path = ctx->rel_path;
+                    fdef.parent_class = type_qn;
+                    fdef.start_line = ts_node_start_point(m).row + TS_LINE_OFFSET;
+                    fdef.end_line = ts_node_end_point(m).row + TS_LINE_OFFSET;
+                    fdef.is_exported = cbm_is_exported(pname, ctx->language);
+                    cbm_defs_push(&ctx->result->defs, ctx->arena, fdef);
+                    extract_ts_object_type_members_at(ctx, obj, type_node, level_qn, spec,
+                                                      depth + 1);
+                }
+            }
+        }
+    }
+}
+
+#define TS_INTERSECTION_DEPTH_MAX 8
+
+/* The object-type parts of an intersection alias, at any nesting
+ * (`Omit<C, "k"> & { k(): T }`, `A & (B & { k(): T })`): their function members belong
+ * to the alias exactly as a plain object-type alias's do. The other parts are types
+ * declared elsewhere, whose members already have their own nodes. */
+static void extract_ts_intersection_members(CBMExtractCtx *ctx, TSNode t, TSNode type_node,
+                                            const char *type_qn, const CBMLangSpec *spec,
+                                            int depth) {
+    if (ts_node_is_null(t) || depth > TS_INTERSECTION_DEPTH_MAX) {
+        return;
+    }
+    const char *k = ts_node_type(t);
+    if (strcmp(k, "object_type") == 0) {
+        extract_ts_object_type_members(ctx, t, type_node, type_qn, spec);
+    } else if (strcmp(k, "intersection_type") == 0 || strcmp(k, "parenthesized_type") == 0) {
+        uint32_t n = ts_node_named_child_count(t);
+        for (uint32_t i = 0; i < n; i++) {
+            extract_ts_intersection_members(ctx, ts_node_named_child(t, i), type_node, type_qn,
+                                            spec, depth + 1);
+        }
+    }
+}
+
+/* TS interface, or a type alias whose value is an object type: each member that is
+ * a function (`teardown(ctx): void`, or `setup: (ctx) => Promise<void>`) is a
+ * Method `T.member`, so a call through a value of that type (`scenario.setup(ctx)`)
+ * has a node to land on. A property of any other type stays a field. An
+ * intersection alias contributes the members of its object-type parts. */
+static void extract_ts_type_members(CBMExtractCtx *ctx, TSNode type_node, const char *type_qn,
+                                    const CBMLangSpec *spec) {
+    TSNode body = ts_node_child_by_field_name(type_node, TS_FIELD("body"));
+    if (ts_node_is_null(body)) {
+        body = ts_node_child_by_field_name(type_node, TS_FIELD("value"));
+    }
+    if (!ts_node_is_null(body) && (strcmp(ts_node_type(body), "intersection_type") == 0 ||
+                                   strcmp(ts_node_type(body), "parenthesized_type") == 0)) {
+        extract_ts_intersection_members(ctx, body, type_node, type_qn, spec, 0);
+        return;
+    }
+    if (ts_node_is_null(body) || (strcmp(ts_node_type(body), "object_type") != 0 &&
+                                  strcmp(ts_node_type(body), "interface_body") != 0)) {
+        return;
+    }
+    extract_ts_object_type_members(ctx, body, type_node, type_qn, spec);
+}
+
 /* True for a C# 14 extension block. The vendored tree-sitter-c-sharp has no
  * `extension` production, so `extension(string text) { ... }` parses as a
  * constructor_declaration named `extension` and nothing flags it: has_error
@@ -11283,6 +12625,12 @@ static void extract_csharp_extension_members(CBMExtractCtx *ctx, TSNode ext_node
 // Extract methods inside a class body
 static void extract_class_methods(CBMExtractCtx *ctx, TSNode class_node, const char *class_qn,
                                   const CBMLangSpec *spec) {
+    if ((ctx->language == CBM_LANG_TYPESCRIPT || ctx->language == CBM_LANG_TSX) &&
+        (strcmp(ts_node_type(class_node), "interface_declaration") == 0 ||
+         strcmp(ts_node_type(class_node), "type_alias_declaration") == 0)) {
+        extract_ts_type_members(ctx, class_node, class_qn, spec);
+        return;
+    }
     TSNode body = find_class_member_body(class_node, ctx->language);
     if (ts_node_is_null(body)) {
         return;
@@ -11335,9 +12683,86 @@ static void extract_class_methods(CBMExtractCtx *ctx, TSNode class_node, const c
         // React event-handler pattern). It is not in function_node_types, so it
         // would otherwise be dropped. Peek through to the inner arrow and take
         // the method name from the field's `name` child (#new_ts_class_field_arrow).
+        // A field holding an object literal of functions, `key = { member: (id) => ... }`:
+        // each member is a Method `Class.key.member`, receiver `Class.key`, so a call
+        // `this.cache.key.member()` has a node to land on. Without one the call had no
+        // target at all (measured 2026-10-18: 6 production calls on a NestJS backend).
+        if ((strcmp(ts_node_type(child), "public_field_definition") == 0 ||
+             strcmp(ts_node_type(child), "field_definition") == 0) &&
+            (ctx->language == CBM_LANG_TYPESCRIPT || ctx->language == CBM_LANG_TSX ||
+             ctx->language == CBM_LANG_JAVASCRIPT)) {
+            TSNode obj = ts_node_child_by_field_name(child, TS_FIELD("value"));
+            if (!ts_node_is_null(obj) && strcmp(ts_node_type(obj), "object") == 0) {
+                uint32_t on = ts_node_named_child_count(obj);
+                /* The field itself is a Field node `Class.key`, pushed before its first
+                 * member so each member's DEFINES_METHOD edge (parent_class) has an
+                 * owner. Not the class: a member `get` hung off the class would join
+                 * its method set and OVERRIDE a base class's own `get`. */
+                bool field_pushed = false;
+                for (uint32_t oi = 0; oi < on; oi++) {
+                    TSNode member = ts_node_named_child(obj, oi);
+                    TSNode fn = member;
+                    if (strcmp(ts_node_type(member), "pair") == 0) {
+                        fn = ts_node_child_by_field_name(member, TS_FIELD("value"));
+                    }
+                    TSNode field_name;
+                    TSNode key_name;
+                    if (ts_node_is_null(fn) ||
+                        !cbm_ts_field_object_member(fn, &field_name, &key_name)) {
+                        continue;
+                    }
+                    char *fld = cbm_node_text(ctx->arena, field_name, ctx->source);
+                    if (fld && fld[0] && !field_pushed) {
+                        CBMDefinition fdef;
+                        memset(&fdef, 0, sizeof(fdef));
+                        fdef.name = fld;
+                        fdef.qualified_name = cbm_arena_sprintf(ctx->arena, "%s.%s", class_qn, fld);
+                        fdef.label = "Field";
+                        fdef.file_path = ctx->rel_path;
+                        fdef.parent_class = class_qn;
+                        fdef.start_line = ts_node_start_point(child).row + TS_LINE_OFFSET;
+                        fdef.end_line = ts_node_end_point(child).row + TS_LINE_OFFSET;
+                        fdef.is_exported = cbm_is_exported(fld, ctx->language);
+                        cbm_defs_push(&ctx->result->defs, ctx->arena, fdef);
+                        field_pushed = true;
+                    }
+                    if (fld && fld[0]) {
+                        push_method_def(ctx, fn, class_node,
+                                        cbm_arena_sprintf(ctx->arena, "%s.%s", class_qn, fld), spec,
+                                        key_name);
+                    }
+                }
+                continue;
+            }
+        }
+
         if (strcmp(ts_node_type(child), "public_field_definition") == 0) {
             TSNode value = ts_node_child_by_field_name(child, TS_FIELD("value"));
             if (ts_node_is_null(value) || !cbm_kind_in_set(value, spec->function_node_types)) {
+                /* A TS field holding a function it is handed, not one it defines
+                 * (`private readonly keyLock: NmiKeyLock`, set in the constructor): a
+                 * Method when this file calls it through its class (`this.keyLock(k,
+                 * work)`, or `p.keyLock()` with `p: Provider`), whatever its annotation
+                 * names, so the call has a node to land on. */
+                TSNode fname = ts_node_child_by_field_name(child, TS_FIELD("name"));
+                TSNode ann = ts_node_child_by_field_name(child, TS_FIELD("type"));
+                TSNode ft = ts_node_is_null(ann) ? ann : ts_node_named_child(ann, 0);
+                bool ts_named =
+                    (ctx->language == CBM_LANG_TYPESCRIPT || ctx->language == CBM_LANG_TSX) &&
+                    !ts_node_is_null(fname) &&
+                    strcmp(ts_node_type(fname), "property_identifier") == 0 && !ts_node_is_null(ft);
+                /* A field the annotation itself says is a function, set later or not at
+                 * all (`clickListener: (() => void) | null = null`, `onDone?: () => void`):
+                 * a Method wherever it is called from, as an interface's function member
+                 * is; the file declaring it rarely calls it. */
+                TSNode nf = ts_named ? ts_nullable_function_type(ft, 0) : (TSNode){0};
+                if (!ts_node_is_null(nf)) {
+                    push_method_def(ctx, nf, class_node, class_qn, spec, fname);
+                } else if (ts_named &&
+                           (ts_type_member_is_function(ft) || ts_type_is_reference(ft)) &&
+                           ts_member_called_on(ctx, class_qn, fname)) {
+                    push_method_def(ctx, ft, class_node, class_qn, spec, fname);
+                }
                 continue;
             }
             TSNode fname = ts_node_child_by_field_name(child, TS_FIELD("name"));
@@ -12571,6 +13996,127 @@ static void js_mark_default_export_client(CBMExtractCtx *ctx, int mod_idx) {
     ts_tree_cursor_delete(&cursor);
 }
 
+/* `export default new UserService()`, `export default createLogger()`: the default export
+ * is a VALUE with no name, so no Variable carried the opaque mark and an importer's
+ * `svc.list()` read the module's own `list()` (index v88). It is recorded as the Variable
+ * `default`, marked like a named one: both readers already ask for `module.default`
+ * (ts_lsp.c ts_import_names_variable, pass_pkgmap.c js_ts_export_is_opaque). A name
+ * (`export default x`) is left to that Variable's own mark (ts_opaque_names), a wrapped
+ * component is a Function, and a literal, function or class is no opaque value. */
+static void ts_emit_opaque_default(CBMExtractCtx *ctx) {
+    TSTreeCursor cursor = ts_tree_cursor_new(ctx->root);
+    if (!ts_tree_cursor_goto_first_child(&cursor)) {
+        ts_tree_cursor_delete(&cursor);
+        return;
+    }
+    do {
+        TSNode stmt = ts_tree_cursor_current_node(&cursor);
+        if (strcmp(ts_node_type(stmt), "export_statement") != 0) {
+            continue;
+        }
+        TSNode val = ts_node_child_by_field_name(stmt, TS_FIELD("value"));
+        TSNode v = ts_value_unwrapped(val);
+        if (ts_node_is_null(v) || strcmp(ts_node_type(v), "identifier") == 0 ||
+            !ts_node_is_null(cbm_js_wrapped_component_fn(val, ctx->source)) ||
+            !ts_value_is_opaque(ctx, val)) {
+            continue;
+        }
+        int before = ctx->result->defs.count;
+        push_var_def(ctx, "default", stmt);
+        if (ctx->result->defs.count == before) {
+            break;
+        }
+        CBMDefinition *def = &ctx->result->defs.items[before];
+        def->is_exported = true;
+        /* As for `const x = new X()` (extract_js_vars): the class the value is built from. */
+        if (strcmp(ts_node_type(val), "new_expression") == 0) {
+            TSNode ctor = ts_node_child_by_field_name(val, TS_FIELD("constructor"));
+            if (!ts_node_is_null(ctor) && strcmp(ts_node_type(ctor), "identifier") == 0) {
+                char *cn = cbm_node_text(ctx->arena, ctor, ctx->source);
+                if (cn && cn[0]) {
+                    def->ts_return_shape = cbm_arena_sprintf(ctx->arena, "@%s", cn);
+                }
+            }
+        }
+        ts_mark_opaque_value(ctx, def);
+        break; /* a module has one default export */
+    } while (ts_tree_cursor_goto_next_sibling(&cursor));
+    ts_tree_cursor_delete(&cursor);
+}
+
+/* True when this file binds `local` with `import { create } from 'zustand'` (or
+ * `{ create as local }`). */
+static bool ts_imports_zustand_create(CBMExtractCtx *ctx, TSNode local) {
+    uint32_t rn = ts_node_named_child_count(ctx->root);
+    for (uint32_t i = 0; i < rn; i++) {
+        TSNode st = ts_node_named_child(ctx->root, i);
+        if (strcmp(ts_node_type(st), "import_statement") != 0) {
+            continue;
+        }
+        TSNode src = ts_node_child_by_field_name(st, TS_FIELD("source"));
+        if (!js_node_text_is(src, ctx->source, "'zustand'") &&
+            !js_node_text_is(src, ctx->source, "\"zustand\"")) {
+            continue;
+        }
+        uint32_t cn = ts_node_named_child_count(st);
+        for (uint32_t j = 0; j < cn; j++) {
+            TSNode clause = ts_node_named_child(st, j);
+            if (strcmp(ts_node_type(clause), "import_clause") != 0) {
+                continue;
+            }
+            uint32_t kn = ts_node_named_child_count(clause);
+            for (uint32_t k = 0; k < kn; k++) {
+                TSNode named = ts_node_named_child(clause, k);
+                if (strcmp(ts_node_type(named), "named_imports") != 0) {
+                    continue;
+                }
+                uint32_t sn = ts_node_named_child_count(named);
+                for (uint32_t s = 0; s < sn; s++) {
+                    TSNode spec = ts_node_named_child(named, s);
+                    if (strcmp(ts_node_type(spec), "import_specifier") != 0) {
+                        continue;
+                    }
+                    TSNode nm = ts_node_child_by_field_name(spec, TS_FIELD("name"));
+                    TSNode al = ts_node_child_by_field_name(spec, TS_FIELD("alias"));
+                    if (js_node_text_is(nm, ctx->source, "create") &&
+                        js_node_text_is(ts_node_is_null(al) ? nm : al, ctx->source,
+                                        cbm_node_text(ctx->arena, local, ctx->source))) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
+/* zustand: the state type a store is created with, `create<State>()(init)` (the
+ * curried form the docs give for TypeScript) or `create<State>(init)`, with
+ * `create` imported from 'zustand'. Only a plain type name; NULL otherwise. */
+static const char *ts_zustand_store_state(CBMExtractCtx *ctx, CBMArena *a, TSNode value) {
+    if (ts_node_is_null(value) || strcmp(ts_node_type(value), "call_expression") != 0) {
+        return NULL;
+    }
+    TSNode typed = value;
+    TSNode fn = ts_node_child_by_field_name(value, TS_FIELD("function"));
+    if (!ts_node_is_null(fn) && strcmp(ts_node_type(fn), "call_expression") == 0) {
+        typed = fn;
+        fn = ts_node_child_by_field_name(fn, TS_FIELD("function"));
+    }
+    if (ts_node_is_null(fn) || strcmp(ts_node_type(fn), "identifier") != 0) {
+        return NULL;
+    }
+    TSNode targs = ts_node_child_by_field_name(typed, TS_FIELD("type_arguments"));
+    if (ts_node_is_null(targs) || ts_node_named_child_count(targs) != 1) {
+        return NULL;
+    }
+    TSNode st = ts_node_named_child(targs, 0);
+    if (strcmp(ts_node_type(st), "type_identifier") != 0 || !ts_imports_zustand_create(ctx, fn)) {
+        return NULL;
+    }
+    return cbm_node_text(a, st, ctx->source);
+}
+
 // JS/TS variable extraction: skip function-assigned declarators.
 static void extract_js_vars(CBMExtractCtx *ctx, TSNode node, CBMArena *a) {
     uint32_t n = ts_node_named_child_count(node);
@@ -12585,6 +14131,10 @@ static void extract_js_vars(CBMExtractCtx *ctx, TSNode node, CBMArena *a) {
             const char *vk = ts_node_type(value);
             if (strcmp(vk, "arrow_function") == 0 || strcmp(vk, "function_expression") == 0 ||
                 strcmp(vk, "generator_function") == 0) {
+                continue;
+            }
+            /* A `forwardRef`/`memo` component is minted as a Function. */
+            if (!ts_node_is_null(cbm_js_wrapped_component_fn(value, ctx->source))) {
                 continue;
             }
             is_require = is_require_import_call(value, ctx->source, a);
@@ -12608,9 +14158,87 @@ static void extract_js_vars(CBMExtractCtx *ctx, TSNode node, CBMArena *a) {
                 }
                 int before = ctx->result->defs.count;
                 push_var_def(ctx, cbm_node_text(a, vname, ctx->source), child);
+                /* TS: the declared type travels with the Variable (as a Field's
+                 * does), so a file importing it can type `CHECKS.find(...)`. */
+                TSNode vtype = ts_node_child_by_field_name(child, TS_FIELD("type"));
+                if (ctx->result->defs.count > before && !ts_node_is_null(vtype) &&
+                    (ctx->language == CBM_LANG_TYPESCRIPT || ctx->language == CBM_LANG_TSX)) {
+                    ctx->result->defs.items[before].return_type =
+                        cbm_node_text(a, vtype, ctx->source);
+                }
+                /* S21: `const x = new X()` names the class the value is built from, as
+                 * `@X`; the cross-file collector resolves it through this file's own
+                 * imports (pass_lsp_cross.c pxc_ts_variable_value_type), so a file
+                 * importing x calls X's methods. A Variable carries no other shape. */
+                if (ctx->result->defs.count > before && !ts_node_is_null(value) &&
+                    strcmp(ts_node_type(value), "new_expression") == 0) {
+                    TSNode ctor = ts_node_child_by_field_name(value, TS_FIELD("constructor"));
+                    if (!ts_node_is_null(ctor) && strcmp(ts_node_type(ctor), "identifier") == 0) {
+                        char *cn = cbm_node_text(a, ctor, ctx->source);
+                        if (cn && cn[0]) {
+                            ctx->result->defs.items[before].ts_return_shape =
+                                cbm_arena_sprintf(a, "@%s", cn);
+                        }
+                    }
+                }
+                /* zustand: `create<State>()(...)` records the store's own type, so
+                 * `useX.getState().action()` types here and in an importing file. */
+                if (ctx->result->defs.count > before && ts_node_is_null(vtype) &&
+                    (ctx->language == CBM_LANG_TYPESCRIPT || ctx->language == CBM_LANG_TSX)) {
+                    const char *state = ts_zustand_store_state(ctx, a, value);
+                    if (state) {
+                        ctx->result->defs.items[before].return_type =
+                            cbm_arena_sprintf(a, ": { getState: () => %s }", state);
+                    }
+                }
+                /* `export const calc = tryCalc`: the value is another binding, so a
+                 * renamed import of calc may bind this Variable for a bare call
+                 * (cbm_pipeline_ts_import_definer). An object holder never says so. */
+                if (ctx->result->defs.count > before && !ts_node_is_null(value) &&
+                    strcmp(ts_node_type(value), "identifier") == 0) {
+                    const char **kv = (const char **)cbm_arena_alloc(a, 3 * sizeof(char *));
+                    char *target = cbm_node_text(a, value, ctx->source);
+                    if (kv && target && target[0]) {
+                        kv[0] = "ts_alias";
+                        kv[1] = target;
+                        kv[2] = NULL;
+                        ctx->result->defs.items[before].extra_props = kv;
+                    }
+                }
+                /* `export const logger = createLogger()`: the value is OPAQUE, never an
+                 * object literal whose members are named after the module (`module.isOn`).
+                 * An importer's `logger.info()` is then never the module's own `info()`
+                 * (cbm_js_ts_opaque_value_import_mismatch, ts_note_module_variable; index
+                 * v59). What is not opaque: ts_value_is_opaque, index v64. */
+                if (ctx->result->defs.count > before && !ts_node_is_null(value) &&
+                    (ctx->language == CBM_LANG_TYPESCRIPT || ctx->language == CBM_LANG_TSX ||
+                     ctx->language == CBM_LANG_JAVASCRIPT) &&
+                    ts_value_is_opaque(ctx, value)) {
+                    ts_mark_opaque_value(ctx, &ctx->result->defs.items[before]);
+                }
                 if (ctx->result->defs.count > before &&
                     js_is_axios_create_call(value, ctx->source)) {
                     js_mark_axios_client(a, &ctx->result->defs.items[before], value, ctx->source);
+                }
+                /* `const WRITES: Array<{ call: () => Promise<unknown> }> = [...]`, `const
+                 * cfg = x as { redirects: () => Promise<R[]> }`: the inline type's
+                 * function members are Methods `module.VAR.member`, which the TS
+                 * resolver types the variable (or its elements) as. */
+                bool vlist = false;
+                TSNode vobj =
+                    (ctx->language == CBM_LANG_TYPESCRIPT || ctx->language == CBM_LANG_TSX)
+                        ? cbm_ts_var_object_type(child, ctx->source, &vlist)
+                        : (TSNode){0};
+                if (ctx->result->defs.count > before && !ts_node_is_null(vobj)) {
+                    char *var = cbm_node_text(a, vname, ctx->source);
+                    const char *owner = var && var[0]
+                                            ? cbm_ts_held_holder_qn(a, ctx->module_qn, ctx->project,
+                                                                    ctx->rel_path, var)
+                                            : NULL;
+                    if (owner) {
+                        extract_ts_object_type_members(ctx, vobj, child, owner,
+                                                       cbm_lang_spec(ctx->language));
+                    }
                 }
             }
         }
@@ -15566,6 +17194,90 @@ static void recover_kotlin_error_classes(CBMExtractCtx *ctx, TSNode err_node) {
     }
 }
 
+#define TS_MOCK_CHAIN_MAX 8
+
+/* TS: `jest.fn(...)` / `vi.fn(...)`, or a `.mockX(...)` chain on one
+ * (`jest.fn().mockResolvedValue(v)`): a value that is callable though no function
+ * is written in the source. */
+static bool ts_is_mock_factory_call(TSNode call, const char *source) {
+    for (int depth = 0; depth < TS_MOCK_CHAIN_MAX; depth++) {
+        if (ts_node_is_null(call) || strcmp(ts_node_type(call), "call_expression") != 0) {
+            return false;
+        }
+        TSNode fn = ts_node_child_by_field_name(call, TS_FIELD("function"));
+        if (ts_node_is_null(fn) || strcmp(ts_node_type(fn), "member_expression") != 0) {
+            return false;
+        }
+        TSNode obj = ts_node_child_by_field_name(fn, TS_FIELD("object"));
+        TSNode prop = ts_node_child_by_field_name(fn, TS_FIELD("property"));
+        if (ts_node_is_null(obj) || ts_node_is_null(prop)) {
+            return false;
+        }
+        uint32_t ps = ts_node_start_byte(prop);
+        uint32_t pe = ts_node_end_byte(prop);
+        if (strcmp(ts_node_type(obj), "identifier") == 0) {
+            uint32_t os = ts_node_start_byte(obj);
+            uint32_t oe = ts_node_end_byte(obj);
+            bool host = (oe - os == 4 && memcmp(source + os, "jest", 4) == 0) ||
+                        (oe - os == 2 && memcmp(source + os, "vi", 2) == 0);
+            return host && pe - ps == 2 && memcmp(source + ps, "fn", 2) == 0;
+        }
+        if (pe - ps < 4 || memcmp(source + ps, "mock", 4) != 0) {
+            return false;
+        }
+        call = obj;
+    }
+    return false;
+}
+
+/* TS: an object-literal key whose value is a mock factory call (`listen: jest.fn()`,
+ * the test double of a server or a client) is a Function `module.VAR<path>.key`,
+ * named exactly as an arrow under that key would be (cbm_ts_held_function), so a call
+ * `server.listen()` has a node to land on. Without one it had no target at all
+ * (measured 2026-11-03: 4 test calls on a Next.js frontend). Only where a held arrow
+ * would be named (a file-level or typed holder); a key holding any other call
+ * (`count: makeThing()`) stays node-less. No base type: a mock is not an
+ * implementation a call through the type should dispatch to. */
+static void extract_ts_mock_member_def(CBMExtractCtx *ctx, TSNode call) {
+    CBMArena *a = ctx->arena;
+    if (ctx->enclosing_class_qn) {
+        return;
+    }
+    TSNode pair = ts_node_parent(call);
+    if (ts_node_is_null(pair) || strcmp(ts_node_type(pair), "pair") != 0) {
+        return;
+    }
+    TSNode key = ts_node_child_by_field_name(pair, TS_FIELD("key"));
+    if (ts_node_is_null(key) || strcmp(ts_node_type(key), "property_identifier") != 0 ||
+        !ts_is_mock_factory_call(call, ctx->source)) {
+        return;
+    }
+    CBMTsHeld held;
+    if (!cbm_ts_held_function(a, call, ctx->source, ctx->language, &held)) {
+        return;
+    }
+    char *var = ts_node_is_null(held.var) ? NULL : cbm_node_text(a, held.var, ctx->source);
+    char *name = cbm_node_text(a, key, ctx->source);
+    if (!var || !var[0] || !name || !name[0]) {
+        return;
+    }
+    CBMDefinition def;
+    memset(&def, 0, sizeof(def));
+    def.name = name;
+    def.qualified_name = cbm_arena_sprintf(
+        a, "%s%s.%s%s", cbm_ts_held_holder_qn(a, ctx->module_qn, ctx->project, ctx->rel_path, var),
+        held.path, name, held.fence);
+    if (!def.qualified_name) {
+        return;
+    }
+    def.label = "Function";
+    def.file_path = ctx->rel_path;
+    def.start_line = ts_node_start_point(pair).row + TS_LINE_OFFSET;
+    def.end_line = ts_node_end_point(pair).row + TS_LINE_OFFSET;
+    def.is_test = ctx->result->is_test_file;
+    cbm_defs_push(&ctx->result->defs, a, def);
+}
+
 static void walk_defs(CBMExtractCtx *ctx, TSNode root, const CBMLangSpec *spec, int depth_unused) {
     (void)depth_unused;
     wd_stack_t s = {0};
@@ -15668,6 +17380,10 @@ static void walk_defs(CBMExtractCtx *ctx, TSNode root, const CBMLangSpec *spec, 
 
         /* A split C invocation's body is its scope node. Candidate matching
          * and raw argument/body validation remain inside extract_func_def. */
+        if ((ctx->language == CBM_LANG_TYPESCRIPT || ctx->language == CBM_LANG_TSX) &&
+            strcmp(kind, "call_expression") == 0) {
+            extract_ts_mock_member_def(ctx, node);
+        }
         bool split_c_candidate = ctx->language == CBM_LANG_C && ctx->test_declarations &&
                                  ctx->test_declarations_raw_source &&
                                  strcmp(kind, "compound_statement") == 0;
@@ -15769,6 +17485,7 @@ void cbm_extract_definitions_without_module(CBMExtractCtx *ctx) {
     if (!spec) {
         return;
     }
+    cbm_ts_held_reset(); /* a new file's tree: the list-name cache keys on the old one */
 
     // Walk AST for function/class definitions
     if (is_c_declarator_lang(ctx->language)) {
@@ -15781,6 +17498,7 @@ void cbm_extract_definitions_without_module(CBMExtractCtx *ctx) {
 
     // Extract module-level variables
     extract_variables(ctx, ctx->root, spec);
+    cbm_ts_held_reset(); /* free it too: a worker thread that exits must not hold it */
 }
 
 /* True when rel_path names a Blazor component file. */
@@ -15881,6 +17599,7 @@ void cbm_extract_definitions(CBMExtractCtx *ctx) {
     if (!spec) {
         return;
     }
+    cbm_ts_held_reset(); /* a new file's tree: the list-name cache keys on the old one */
 
     CBMArena *a = ctx->arena;
 
@@ -15922,5 +17641,10 @@ void cbm_extract_definitions(CBMExtractCtx *ctx) {
         ctx->language == CBM_LANG_TSX || ctx->language == CBM_LANG_ARKTS) {
         /* Same language set as extract_js_vars, which marks the bindings. */
         js_mark_default_export_client(ctx, mod_idx);
+    }
+    /* The languages whose module Variables are marked opaque (extract_js_vars). */
+    if (ctx->language == CBM_LANG_JAVASCRIPT || ctx->language == CBM_LANG_TYPESCRIPT ||
+        ctx->language == CBM_LANG_TSX) {
+        ts_emit_opaque_default(ctx);
     }
 }

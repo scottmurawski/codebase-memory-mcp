@@ -564,8 +564,106 @@ static TSPoint cbm_source_end_point(const char *source, uint32_t len) {
  * caller's buffer is never copied or written.
  *
  * A file that is empty or already ends in "\n" is parsed exactly as before. */
+static TSTree *cbm_parse_source_once(TSParser *parser, const char *source, uint32_t source_len,
+                                     TSParseOptions opts);
+
+/* True when `call` (a call_expression whose function is the `import` keyword) was
+ * parsed as the operand of a `typeof` EXPRESSION, where it can only be a type
+ * (`f<typeof import('./x')>()` read as `f < typeof import('./x') > ()`): `typeof` of a
+ * dynamic import is always "object", so no real code says it. Left alone on purpose:
+ * `f<import('./x').T>()`, which misparses too, but whose identifier spelling
+ * (`Import('./x').T`) is no type either, so the re-parse would fail the same way
+ * (measured, 2026-11-02). */
+static bool cbm_ts_import_misread_as_expression(TSNode call) {
+    TSNode up = ts_node_parent(call);
+    if (ts_node_is_null(up) || strcmp(ts_node_type(up), "unary_expression") != 0) {
+        return false;
+    }
+    TSNode op = ts_node_child_by_field_name(up, "operator", (uint32_t)strlen("operator"));
+    if (!ts_node_is_null(op) && strcmp(ts_node_type(op), "typeof") == 0) {
+        return true;
+    }
+    return false;
+}
+
+/* A TypeScript `import('./x')` TYPE inside a call's type arguments
+ * (`vi.mock('./x', async (importOriginal) => { const actual = await
+ * importOriginal<typeof import('./x')>(); ... })`, the usual Vitest partial mock) is
+ * misread by the grammar as a comparison, `importOriginal < typeof import('./x') >
+ * ()`, whose `()` is an error; the error recovery can then swallow the statements
+ * after it, a later `import { f } from './f'` included, so every call of the file
+ * that needed that import was lost (measured: a 1,700-line test file with not one
+ * call linked). The same text with an identifier in place of the keyword parses as
+ * the call with type arguments it is. So when a TS/TSX parse has errors, each
+ * `import` keyword the tree put in such an expression position is replaced by a
+ * same-length identifier in a COPY of the source, and the copy is parsed instead.
+ * Byte offsets and lines are unchanged, and every consumer reads node text from the
+ * real source, so it sees `import` there as before. NULL when there is nothing to
+ * replace. */
+static char *cbm_ts_type_import_patch(TSNode root, const char *source, uint32_t source_len) {
+    char *patched = NULL;
+    TSTreeCursor cur = ts_tree_cursor_new(root);
+    bool more = true;
+    while (more) {
+        TSNode n = ts_tree_cursor_current_node(&cur);
+        if (strcmp(ts_node_type(n), "call_expression") == 0) {
+            TSNode fn = ts_node_child_by_field_name(n, "function", (uint32_t)strlen("function"));
+            uint32_t s = ts_node_is_null(fn) ? 0 : ts_node_start_byte(fn);
+            uint32_t e = ts_node_is_null(fn) ? 0 : ts_node_end_byte(fn);
+            if (!ts_node_is_null(fn) && strcmp(ts_node_type(fn), "import") == 0 && e == s + 6 &&
+                e <= source_len && memcmp(source + s, "import", 6) == 0 &&
+                cbm_ts_import_misread_as_expression(n)) {
+                if (!patched) {
+                    patched = cbm_alloc(CBM_MEM_CLASS_EXTRACT, (size_t)source_len + 1);
+                    if (!patched) {
+                        break;
+                    }
+                    memcpy(patched, source, source_len);
+                    patched[source_len] = '\0';
+                }
+                memcpy(patched + s, "Import", 6);
+            }
+        }
+        if (ts_tree_cursor_goto_first_child(&cur)) {
+            continue;
+        }
+        while (!ts_tree_cursor_goto_next_sibling(&cur)) {
+            if (!ts_tree_cursor_goto_parent(&cur)) {
+                more = false;
+                break;
+            }
+        }
+    }
+    ts_tree_cursor_delete(&cur);
+    return patched;
+}
+
 TSTree *cbm_parse_source(TSParser *parser, const char *source, uint32_t source_len,
                          TSParseOptions opts) {
+    TSTree *tree = cbm_parse_source_once(parser, source, source_len, opts);
+    if (!tree || !ts_node_has_error(ts_tree_root_node(tree))) {
+        return tree;
+    }
+    const TSLanguage *lang = ts_parser_language(parser);
+    if (!lang ||
+        (lang != cbm_ts_language(CBM_LANG_TYPESCRIPT) && lang != cbm_ts_language(CBM_LANG_TSX))) {
+        return tree;
+    }
+    char *patched = cbm_ts_type_import_patch(ts_tree_root_node(tree), source, source_len);
+    if (!patched) {
+        return tree;
+    }
+    TSTree *repaired = cbm_parse_source_once(parser, patched, source_len, opts);
+    cbm_free(CBM_MEM_CLASS_EXTRACT, patched);
+    if (!repaired) {
+        return tree; /* e.g. the budget ran out on the second parse: keep the first */
+    }
+    ts_tree_delete(tree);
+    return repaired;
+}
+
+static TSTree *cbm_parse_source_once(TSParser *parser, const char *source, uint32_t source_len,
+                                     TSParseOptions opts) {
     CBMStringInput input = {source, source_len, source_len > 0 && source[source_len - 1] != '\n'};
     TSInput ts_input = {&input, cbm_string_read, TSInputEncodingUTF8, NULL};
     TSTree *tree = ts_parser_parse_with_options(parser, NULL, ts_input, opts);

@@ -111,6 +111,27 @@ cbm_version_cohort_maintenance_presence_t cbm_version_cohort_maintenance_presenc
 cbm_version_cohort_maintenance_presence_t cbm_version_cohort_maintenance_presence_terminal(
     cbm_version_cohort_manager_t *manager);
 
+/* Long-lived terminal observer for a thread that polls maintenance presence
+ * for a whole process lifetime. Same answers and terminal contract as
+ * cbm_version_cohort_maintenance_presence_terminal, but the path is proven
+ * (full directory revalidation, which on Windows opens every ancestor folder)
+ * only once per reprove_interval_ms; in between, a poll is one nonblocking
+ * lock and unlock on the handle that proof validated. An idle process polling
+ * four times a second otherwise reopens the path ~100 times a second for its
+ * whole life. The observer counts as a manager registration until freed, so
+ * it must be freed before cbm_version_cohort_manager_free(). poll and free
+ * belong to one thread. */
+typedef struct cbm_version_cohort_maintenance_observer cbm_version_cohort_maintenance_observer_t;
+cbm_version_cohort_maintenance_observer_t *cbm_version_cohort_maintenance_observer_new(
+    cbm_version_cohort_manager_t *manager, uint32_t reprove_interval_ms);
+cbm_version_cohort_maintenance_presence_t cbm_version_cohort_maintenance_observer_poll(
+    cbm_version_cohort_maintenance_observer_t *observer);
+/* Polls that took the full validated path (the first poll always does). */
+uint64_t cbm_version_cohort_maintenance_observer_full_checks(
+    const cbm_version_cohort_maintenance_observer_t *observer);
+cbm_private_file_lock_status_t cbm_version_cohort_maintenance_observer_free(
+    cbm_version_cohort_maintenance_observer_t **observer_io);
+
 /* The daemon holds this separate EX marker for its generation after taking
  * the stable daemon lifetime reservation. A local CLI can therefore
  * distinguish a current coordinated daemon from a pre-cohort daemon without

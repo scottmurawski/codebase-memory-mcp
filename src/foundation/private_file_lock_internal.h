@@ -71,6 +71,25 @@ cbm_private_file_lock_status_t cbm_private_file_lock_payload_write(cbm_private_f
  * should treat as transient. The directory must outlive the lock. */
 cbm_private_file_lock_status_t cbm_private_file_lock_touch(cbm_private_file_lock_t *lock);
 
+/* Retained observation. A periodic observer that re-acquired through
+ * try_acquire every few hundred milliseconds re-proved the whole directory
+ * path each time; on Windows that is two dozen CreateFileW calls per probe,
+ * forever, in every idle process. Instead the observer acquires once (full
+ * validation), drops the native lock but keeps the validated handle, and then
+ * probes that handle: no path is reopened, so nothing a peer could swap is
+ * consulted. The handle can still go stale if the path is later made to name
+ * another file, so callers must re-prove the path through try_acquire on a
+ * bounded interval.
+ *
+ * unlock_retain: OK leaves the lock object unlocked but open; it must still be
+ * passed to cbm_private_file_lock_release(). Idempotent on an unlocked object.
+ * probe_retained: on an unlocked object, try the lock in its original mode,
+ * nonblocking, and release it again at once. OK = nobody held a conflicting
+ * lock (the object is unlocked again); BUSY = contention; IO = a native
+ * failure, possibly leaving the object locked, which release() completes. */
+cbm_private_file_lock_status_t cbm_private_file_lock_unlock_retain(cbm_private_file_lock_t *lock);
+cbm_private_file_lock_status_t cbm_private_file_lock_probe_retained(cbm_private_file_lock_t *lock);
+
 /* Forces the next successfully acquired native lock down the post-lock
  * validation cleanup path and injects pre-call release failures there. */
 bool cbm_private_lock_directory_fail_post_acquire_cleanup_for_test(

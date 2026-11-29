@@ -67,6 +67,8 @@ struct CBMType {
             const char** param_names;  // NULL-terminated
             const CBMType** param_types; // NULL-terminated
             const CBMType** return_types; // NULL-terminated
+            const char* origin_qn;  // TS: the function a literal's key names, else NULL
+            bool module_member;     // TS: origin_qn is a member of a loaded module
         } func;                                             // FUNC
         struct {
             const char** method_names;  // NULL-terminated

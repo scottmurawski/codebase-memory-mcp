@@ -997,6 +997,16 @@ static bool specifier_names_declared_package(const CBMHashTable *declared_packag
     return false;
 }
 
+/* The #1355 in-tree test for a JS/TS specifier, shared so the JS/TS
+ * name-binding guard (cbm_js_ts_binding_excludes_target) reads an import the
+ * same way the shadow guard below does: a relative or absolute path, or a
+ * bare name the tree's own manifests claim (a workspace sibling), is in-tree
+ * even when it materialized no IMPORTS edge. */
+bool cbm_import_specifier_in_tree(const char *module_path, const CBMHashTable *indexed_packages) {
+    return specifier_is_relative(module_path) ||
+           specifier_names_indexed_package(indexed_packages, module_path);
+}
+
 static bool import_map_binds(const char **import_map_keys, int import_map_count,
                              const char *local_name) {
     if (!import_map_keys || import_map_count <= 0) {
@@ -1174,6 +1184,19 @@ bool cbm_suppress_weak_import_bound_call(bool enabled, bool import_binding_contr
         return false;
     }
     return weak_short_name_strategy(strategy);
+}
+
+/* The JS/TS name-binding guard's drop-list. In an ES module a free identifier
+ * reaches another module only through an import, so once the caller has shown
+ * the file's binding excludes the target (a package import, a global, a local
+ * -- cbm_js_ts_binding_excludes_target), every match made by spelling alone is
+ * fabricated: `describe()` -> ClubRatesService.describe, `new URL()` -> an enum
+ * member, `console.log()` -> a project console module. qualified_suffix joins
+ * the weak list here because its evidence is spelling too; the member guard
+ * keeps it, since there a dotted callee may be a typed receiver chain. */
+bool cbm_name_guess_strategy(const char *strategy) {
+    return weak_short_name_strategy(strategy) ||
+           (strategy && strcmp(strategy, "qualified_suffix") == 0);
 }
 
 static bool js_ts_family(CBMLanguage lang) {
@@ -2104,10 +2127,12 @@ void cbm_registry_add_lang_in_module(cbm_registry_t *r, const char *name,
     if (lang == CBM_LANG_VISUALBASIC) {
         vb_index_folded(r, primary);
     }
-    /* '#' is a QN fence; no extractor mints one for a REGISTERED definition
-     * today (Rust cfg twins are variants of one plain QN; a C macro's QN ends in
-     * "#macro", but Macro is no registry label, so it never gets here). A
-     * grammar that starts
+    /* '#' is a QN fence. One extractor mints one for a REGISTERED definition: a
+     * TS typed literal's function whose variable is named like its type is
+     * `module.VAR.key#impl` (helpers.c cbm_ts_typed_literal_fence), filed here
+     * under `key` as well. (Rust cfg twins are variants of one plain QN; a C
+     * macro's QN ends in "#macro", but Macro is no registry label, so it never
+     * gets here.) A grammar that starts
      * minting a '#' opts into this second key by doing so, whatever it means by
      * the fence: its symbols become reachable under the passed name as well,
      * and they share that name's bucket with everything else filed under it.

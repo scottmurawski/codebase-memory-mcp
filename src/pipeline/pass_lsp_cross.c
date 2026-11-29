@@ -654,6 +654,499 @@ static const char *pxc_qn_leaf(const char *name) {
     return leaf;
 }
 
+/* A member's type: a class, or an interface or type alias the member is
+ * declared as (`const repo: UserRepo = new FakeRepo()`), whose methods calls
+ * resolve to as well. */
+static bool pxc_node_is_type(const cbm_gbuf_node_t *n) {
+    return n && cbm_label_is_type_like(n->label);
+}
+
+static bool pxc_node_is_class(const cbm_gbuf_node_t *n) {
+    return n && n->label && strcmp(n->label, "Class") == 0;
+}
+
+/* The type a published shape's `@local` names: the import map's value for
+ * `local` when it is itself a type (a renamed or default import binds the
+ * definition, cbm_pipeline_ts_import_definer); else the value plus `.local`,
+ * but only for an import binding `local` under its own name, since a renamed
+ * or default import plus its local name names some other symbol. Only a
+ * type-like node counts; anything else is left out, never guessed. */
+static const char *pxc_ts_import_bound_qn(CBMArena *arena, const char *local,
+                                          const pxc_base_scope_t *bs,
+                                          bool (*accept)(const cbm_gbuf_node_t *));
+
+static const char *pxc_ts_shape_class_qn(CBMArena *arena, const char *local,
+                                         const pxc_base_scope_t *bs) {
+    return pxc_ts_import_bound_qn(arena, local, bs, pxc_node_is_type);
+}
+
+static bool pxc_node_is_function(const cbm_gbuf_node_t *n) {
+    return n && n->label && strcmp(n->label, "Function") == 0;
+}
+
+/* The definition this file's import binds to `local`, when `accept` takes its node
+ * (pxc_ts_shape_class_qn: a type; ReturnType<typeof f>: a function). */
+static const char *pxc_ts_import_bound_qn(CBMArena *arena, const char *local,
+                                          const pxc_base_scope_t *bs,
+                                          bool (*accept)(const cbm_gbuf_node_t *)) {
+    const char *val = NULL;
+    for (int i = 0; i < bs->imp_count && !val; i++) {
+        if (bs->imp_keys[i] && strcmp(bs->imp_keys[i], local) == 0) {
+            val = bs->imp_vals[i];
+        }
+    }
+    if (!val || !bs->gbuf) {
+        return NULL;
+    }
+    if (accept(cbm_gbuf_find_by_qn(bs->gbuf, val))) {
+        return cbm_arena_strdup(arena, val);
+    }
+    const CBMImport *imp = NULL;
+    for (int i = 0; bs->imports && i < bs->imports->count; i++) {
+        const CBMImport *it = &bs->imports->items[i];
+        if (it->reexport || !it->local_name || strcmp(it->local_name, local) != 0) {
+            continue;
+        }
+        if (imp) {
+            return NULL; /* bound twice */
+        }
+        imp = it;
+    }
+    if (!imp || imp->is_default || (imp->member && strcmp(imp->member, local) != 0)) {
+        return NULL;
+    }
+    const char *qn = cbm_arena_sprintf(arena, "%s.%s", val, local);
+    return qn && accept(cbm_gbuf_find_by_qn(bs->gbuf, qn)) ? qn : NULL;
+}
+
+/* A JS/TS definition's ts_return_shape, `{=name:REF;...}` with REF a class QN
+ * or `@local` (ts_lsp.c ts_publish_inferred_returns), resolved through this
+ * file's own import map -- the one its calls use -- into `{=name:QN;...}`,
+ * the text the TS cross-file resolver parses as the return type. A member
+ * whose class cannot be named exactly is left out; NULL when none is left. */
+static const char *pxc_ts_resolve_return_shape(CBMArena *arena, const char *shape,
+                                               const pxc_base_scope_t *bs) {
+    size_t len = strlen(shape);
+    /* A function returning a class instance publishes the class alone: `@local` or
+     * a QN (ts_publish_inferred_returns). Only a class node is taken. */
+    if (len > 1 && shape[0] != '{') {
+        /* `REF[]`: a list of that class's instances. */
+        bool list = len > 3 && shape[len - 2] == '[' && shape[len - 1] == ']';
+        const char *ref = list ? cbm_arena_strndup(arena, shape, len - 2) : shape;
+        const char *cls = !ref            ? NULL
+                          : ref[0] == '@' ? pxc_ts_shape_class_qn(arena, ref + 1, bs)
+                                          : ref;
+        if (!cls || !bs->gbuf || !pxc_node_is_class(cbm_gbuf_find_by_qn(bs->gbuf, cls))) {
+            return NULL;
+        }
+        return list ? cbm_arena_sprintf(arena, "%s[]", cls) : cbm_arena_strdup(arena, cls);
+    }
+    if (len < 4 || shape[0] != '{' || shape[1] != '=' || shape[len - 1] != '}') {
+        return NULL;
+    }
+    const char *out = NULL;
+    size_t i = 2;
+    while (i < len - 1) {
+        size_t colon = i;
+        while (colon < len - 1 && shape[colon] != ':') {
+            colon++;
+        }
+        size_t end = colon;
+        while (end < len - 1 && shape[end] != ';') {
+            end++;
+        }
+        if (colon >= end || colon == i) {
+            break;
+        }
+        char *name = cbm_arena_strndup(arena, shape + i, colon - i);
+        char *ref = cbm_arena_strndup(arena, shape + colon + 1, end - colon - 1);
+        const char *qn = NULL;
+        if (ref && ref[0] == '@') {
+            qn = pxc_ts_shape_class_qn(arena, ref + 1, bs);
+        } else if (ref && bs->gbuf && pxc_node_is_type(cbm_gbuf_find_by_qn(bs->gbuf, ref))) {
+            qn = ref;
+        }
+        if (name && qn) {
+            out = out ? cbm_arena_sprintf(arena, "%s;%s:%s", out, name, qn)
+                      : cbm_arena_sprintf(arena, "{=%s:%s", name, qn);
+        }
+        i = end + 1;
+    }
+    return out ? cbm_arena_sprintf(arena, "%s}", out) : NULL;
+}
+
+static bool pxc_ts_plain_name(const char *s) {
+    if (!s || !s[0] || (s[0] >= '0' && s[0] <= '9')) {
+        return false;
+    }
+    for (const char *p = s; *p; p++) {
+        if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || (*p >= '0' && *p <= '9') ||
+              *p == '_' || *p == '$')) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool pxc_ts_ident_char(char c);
+static const char *pxc_ts_qualify_imported_names(CBMArena *arena, const char *text,
+                                                 const char *scope, const pxc_base_scope_t *bs);
+
+/* `ReturnType<typeof NAME>` (any spacing, nothing after it) -> NAME, else NULL. */
+static const char *pxc_ts_return_query_name(CBMArena *arena, const char *ann) {
+    static const char head[] = "ReturnType";
+    if (!ann || strncmp(ann, head, sizeof(head) - 1) != 0) {
+        return NULL;
+    }
+    const char *p = ann + sizeof(head) - 1;
+    while (*p == ' ' || *p == '\t') {
+        p++;
+    }
+    if (*p++ != '<') {
+        return NULL;
+    }
+    while (*p == ' ' || *p == '\t') {
+        p++;
+    }
+    if (strncmp(p, "typeof", 6) != 0 || (p[6] != ' ' && p[6] != '\t')) {
+        return NULL;
+    }
+    p += 6;
+    while (*p == ' ' || *p == '\t') {
+        p++;
+    }
+    const char *start = p;
+    while (pxc_ts_ident_char(*p)) {
+        p++;
+    }
+    const char *end = p;
+    while (*p == ' ' || *p == '\t') {
+        p++;
+    }
+    if (end == start || *p != '>') {
+        return NULL;
+    }
+    p++;
+    while (*p == ' ' || *p == '\t' || *p == ';' || *p == '\r' || *p == '\n') {
+        p++;
+    }
+    if (*p) {
+        return NULL;
+    }
+    char *name = cbm_arena_strndup(arena, start, (size_t)(end - start));
+    return pxc_ts_plain_name(name) ? name : NULL;
+}
+
+/* S21: the type a JS/TS module Variable holds, named so another file can use it.
+ * `export const p: Provider = new Router()`: the value is built from Router, so a
+ * call on p runs Router's method (the agreed rule: the built class when the code
+ * shows it, else the declared interface). The class is looked up beside the
+ * variable, then through this file's own imports (pxc_ts_shape_class_qn), as a
+ * factory shape is. A declared type that is a bare name declared elsewhere is
+ * resolved the same way, so `p: Provider` with Provider imported types p too.
+ * NULL keeps the declared text, which already works for a type declared beside it. */
+static const char *pxc_ts_variable_value_type(CBMArena *arena, const CBMDefinition *src,
+                                              const pxc_base_scope_t *bs) {
+    if (!bs || !bs->gbuf || !src->qualified_name || !src->name) {
+        return NULL;
+    }
+    size_t ql = strlen(src->qualified_name);
+    size_t nl = strlen(src->name);
+    if (ql <= nl + 1 || src->qualified_name[ql - nl - 1] != '.') {
+        return NULL;
+    }
+    const char *scope = cbm_arena_strndup(arena, src->qualified_name, ql - nl - 1);
+    /* A Variable's return_type is the annotation as written, colon included
+     * (`: Provider`); the name starts after it. */
+    const char *ann = src->return_type;
+    while (ann && (*ann == ':' || *ann == ' ' || *ann == '\t')) {
+        ann++;
+    }
+    /* `export let latest: ReturnType<typeof useThing>`: the function is named by its QN
+     * (beside the variable, else through this file's import), so a file importing
+     * `latest` resolves the same function the annotation means; the TS resolver
+     * reads the function's declared return from there (ts_lsp.c
+     * ts_resolve_return_query). */
+    const char *fn_name = pxc_ts_return_query_name(arena, ann);
+    if (fn_name) {
+        const char *own = cbm_arena_sprintf(arena, "%s.%s", scope, fn_name);
+        const char *fn_qn = own && pxc_node_is_function(cbm_gbuf_find_by_qn(bs->gbuf, own))
+                                ? own
+                                : pxc_ts_import_bound_qn(arena, fn_name, bs, pxc_node_is_function);
+        return fn_qn ? cbm_arena_sprintf(arena, "ReturnType<typeof %s>", fn_qn) : NULL;
+    }
+    const char *ann_qn = NULL;
+    bool ann_beside = false;
+    if (pxc_ts_plain_name(ann)) {
+        const char *own = cbm_arena_sprintf(arena, "%s.%s", scope, ann);
+        if (own && pxc_node_is_type(cbm_gbuf_find_by_qn(bs->gbuf, own))) {
+            ann_qn = own;
+            ann_beside = true;
+        } else {
+            ann_qn = pxc_ts_shape_class_qn(arena, ann, bs);
+        }
+    }
+    const char *built = NULL;
+    if (src->ts_return_shape && src->ts_return_shape[0] == '@' &&
+        pxc_ts_plain_name(src->ts_return_shape + 1)) {
+        const char *local = src->ts_return_shape + 1;
+        const char *own = cbm_arena_sprintf(arena, "%s.%s", scope, local);
+        built = own && pxc_node_is_class(cbm_gbuf_find_by_qn(bs->gbuf, own))
+                    ? own
+                    : pxc_ts_shape_class_qn(arena, local, bs);
+        if (built && !pxc_node_is_class(cbm_gbuf_find_by_qn(bs->gbuf, built))) {
+            built = NULL;
+        }
+    }
+    if (built && (!ann || !ann[0])) {
+        return built;
+    }
+    const cbm_gbuf_node_t *an = ann_qn ? cbm_gbuf_find_by_qn(bs->gbuf, ann_qn) : NULL;
+    if (built && an && an->label && strcmp(an->label, "Interface") == 0) {
+        return built;
+    }
+    if (ann_qn) {
+        return ann_beside ? NULL : ann_qn;
+    }
+    /* `Req<Draft>[]` crosses as written and the importer reads a bare name as the
+     * definer's (parse_ts_type_text), so a generic the definer imports is written as its
+     * QN. */
+    if (!ann || !ann[0]) {
+        return NULL;
+    }
+    const char *written = pxc_ts_qualify_imported_names(arena, ann, scope, bs);
+    return written != ann ? written : NULL;
+}
+
+/* A TS type name as the file that wrote it means it: a type declared beside
+ * (`scope.Name`), else the type this file's import binds (pxc_ts_shape_class_qn).
+ * NULL when neither names a type node. */
+static const char *pxc_ts_type_name_qn(CBMArena *arena, const char *name, const char *scope,
+                                       const pxc_base_scope_t *bs) {
+    if (!pxc_ts_plain_name(name) || !scope || !bs || !bs->gbuf) {
+        return NULL;
+    }
+    const char *own = cbm_arena_sprintf(arena, "%s.%s", scope, name);
+    if (own && pxc_node_is_type(cbm_gbuf_find_by_qn(bs->gbuf, own))) {
+        return own;
+    }
+    return pxc_ts_shape_class_qn(arena, name, bs);
+}
+
+static bool pxc_ts_ident_char(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' ||
+           c == '$';
+}
+
+/* A TS function's declared return type as another file must read it: each name
+ * this file IMPORTS is written as the type's QN (`Promise<Sec>` with Sec imported
+ * becomes `Promise<proj.sec.Sec>`). The cross-file resolver qualifies a bare name
+ * with the DEFINING module (parse_ts_type_text), so an imported one named a type
+ * that does not exist and the call on the result was lost (`this.helper().x()`
+ * with helper declared in a base class). A qualified `ns.T`, an object key
+ * (`{ k: T }`, `{ m(): T }`) and text inside quotes are left as written. Returns
+ * `text` itself when nothing changed. */
+static const char *pxc_ts_qualify_imported_names(CBMArena *arena, const char *text,
+                                                 const char *scope, const pxc_base_scope_t *bs) {
+    if (!text || !text[0] || !bs || !bs->gbuf) {
+        return text;
+    }
+    const char *out = NULL; /* built lazily: most texts change nothing */
+    size_t flushed = 0;
+    size_t len = strlen(text);
+    char quote = 0;
+    for (size_t i = 0; i < len;) {
+        char c = text[i];
+        if (quote) {
+            if (c == '\\' && i + 1 < len) {
+                i += 2;
+                continue;
+            }
+            if (c == quote) {
+                quote = 0;
+            }
+            i++;
+            continue;
+        }
+        if (c == '"' || c == '\'' || c == '`') {
+            quote = c;
+            i++;
+            continue;
+        }
+        if (!pxc_ts_ident_char(c) || (c >= '0' && c <= '9')) {
+            i++;
+            continue;
+        }
+        size_t start = i;
+        while (i < len && pxc_ts_ident_char(text[i])) {
+            i++;
+        }
+        if (start > 0 && text[start - 1] == '.') {
+            continue; /* the member of a qualified name */
+        }
+        if (i < len && text[i] == '.') {
+            continue; /* the namespace of a qualified name */
+        }
+        size_t j = i;
+        while (j < len && (text[j] == ' ' || text[j] == '?')) {
+            j++;
+        }
+        if (j < len && (text[j] == ':' || text[j] == '(')) {
+            continue; /* an object key or a method name */
+        }
+        char *name = cbm_arena_strndup(arena, text + start, i - start);
+        const char *own = name ? cbm_arena_sprintf(arena, "%s.%s", scope, name) : NULL;
+        if (!own) {
+            continue;
+        }
+        /* A name declared beside is written as its QN too: left bare, a class named
+         * like a stdlib type (`Response`) would read as that type (index v64). */
+        const char *qn = pxc_node_is_type(cbm_gbuf_find_by_qn(bs->gbuf, own))
+                             ? own
+                             : pxc_ts_shape_class_qn(arena, name, bs);
+        if (!qn) {
+            continue;
+        }
+        const char *head = cbm_arena_strndup(arena, text + flushed, start - flushed);
+        out = cbm_arena_sprintf(arena, "%s%s%s", out ? out : "", head ? head : "", qn);
+        flushed = i;
+    }
+    if (!out) {
+        return text;
+    }
+    return cbm_arena_sprintf(arena, "%s%s", out, text + flushed);
+}
+
+/* TS: fold the file's declared field types (result->field_types) into their class
+ * or interface defs' field_defs as "name:QN|name:QN", the format the TS registrar
+ * reads (ts_register_lsp_defs). One type name per field, optionally `| null` /
+ * `| undefined`, resolved the way the file itself means it (pxc_ts_type_name_qn);
+ * any other shape (generic, array, union of types, inline object) is left out,
+ * never guessed. Other files see a class only through these defs, so without this
+ * no field of a TS class or interface reached them: `this.security.x()` in a
+ * subclass in another file and `deps.audit.x()` with `deps: Deps` imported had no
+ * type past the first member. */
+static const char *pxc_ts_field_type_name(CBMArena *arena, const char *text) {
+    const char *keep = NULL;
+    size_t keep_len = 0;
+    const char *p = text;
+    while (p && *p) {
+        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || *p == ':' || *p == '|') {
+            p++;
+        }
+        if (!*p) {
+            break;
+        }
+        const char *s = p;
+        while (*p && *p != '|') {
+            p++;
+        }
+        size_t n = (size_t)(p - s);
+        while (n > 0 &&
+               (s[n - 1] == ' ' || s[n - 1] == '\t' || s[n - 1] == '\n' || s[n - 1] == '\r')) {
+            n--;
+        }
+        if ((n == 4 && strncmp(s, "null", 4) == 0) || (n == 9 && strncmp(s, "undefined", 9) == 0)) {
+            continue;
+        }
+        if (keep) {
+            return NULL; /* a union of two types */
+        }
+        keep = s;
+        keep_len = n;
+    }
+    if (!keep || keep_len == 0) {
+        return NULL;
+    }
+    char *name = cbm_arena_strndup(arena, keep, keep_len);
+    return pxc_ts_plain_name(name) ? name : NULL;
+}
+
+/* The element of a field typed as a list of one named type, `T[]`, `readonly T[]`,
+ * `Array<T>` or `ReadonlyArray<T>` (`static instances: Marker[] = []`), else NULL.
+ * Published as `QN[]`, which the registrar parses back as Array<QN>, so
+ * `Marker.instances[0].ping()` in another file reaches Marker. */
+static const char *pxc_ts_field_array_elem(CBMArena *arena, const char *text) {
+    if (!text) {
+        return NULL;
+    }
+    const char *s = text;
+    while (*s == ' ' || *s == '\t' || *s == ':') {
+        s++;
+    }
+    size_t n = strlen(s);
+    while (n > 0 && (s[n - 1] == ' ' || s[n - 1] == '\t' || s[n - 1] == '\r' || s[n - 1] == '\n' ||
+                     s[n - 1] == ';')) {
+        n--;
+    }
+    if (n > 9 && strncmp(s, "readonly ", 9) == 0) {
+        s += 9;
+        n -= 9;
+    }
+    const char *e = NULL;
+    size_t en = 0;
+    if (n > 2 && s[n - 2] == '[' && s[n - 1] == ']') {
+        e = s;
+        en = n - 2;
+    } else if (n > 7 && strncmp(s, "Array<", 6) == 0 && s[n - 1] == '>') {
+        e = s + 6;
+        en = n - 7;
+    } else if (n > 15 && strncmp(s, "ReadonlyArray<", 14) == 0 && s[n - 1] == '>') {
+        e = s + 14;
+        en = n - 15;
+    }
+    if (!e || en == 0) {
+        return NULL;
+    }
+    char *name = cbm_arena_strndup(arena, e, en);
+    return pxc_ts_plain_name(name) ? name : NULL;
+}
+
+static void pxc_fold_ts_field_types(CBMArena *arena, const CBMFileResult *result, CBMLSPDef *defs,
+                                    int start, int end, const pxc_base_scope_t *bs) {
+    int nf = result ? result->field_types.count : 0;
+    if (!arena || nf == 0 || !defs || start >= end || !bs || !bs->gbuf) {
+        return;
+    }
+    for (int si = start; si < end; si++) {
+        CBMLSPDef *owner = &defs[si];
+        if (!owner->label || !owner->qualified_name ||
+            (strcmp(owner->label, "Class") != 0 && strcmp(owner->label, "Interface") != 0 &&
+             strcmp(owner->label, "Type") != 0)) {
+            continue;
+        }
+        const char *dot = strrchr(owner->qualified_name, '.');
+        if (!dot) {
+            continue;
+        }
+        const char *scope =
+            cbm_arena_strndup(arena, owner->qualified_name, (size_t)(dot - owner->qualified_name));
+        const char *acc = NULL;
+        for (int f = 0; f < nf; f++) {
+            const CBMFieldType *ft = &result->field_types.items[f];
+            if (!ft->class_qn || !ft->field_name || !ft->field_name[0] ||
+                strcmp(ft->class_qn, owner->qualified_name) != 0) {
+                continue;
+            }
+            const char *name = pxc_ts_field_type_name(arena, ft->type_text);
+            const char *qn = name ? pxc_ts_type_name_qn(arena, name, scope, bs) : NULL;
+            const char *elem = qn ? NULL : pxc_ts_field_array_elem(arena, ft->type_text);
+            const char *eqn = elem ? pxc_ts_type_name_qn(arena, elem, scope, bs) : NULL;
+            if (eqn) {
+                qn = cbm_arena_sprintf(arena, "%s[]", eqn);
+            }
+            if (!qn) {
+                continue;
+            }
+            acc = acc ? cbm_arena_sprintf(arena, "%s|%s:%s", acc, ft->field_name, qn)
+                      : cbm_arena_sprintf(arena, "%s:%s", ft->field_name, qn);
+        }
+        if (acc) {
+            owner->field_defs = acc;
+        }
+    }
+}
+
 static bool pxc_go_ident_byte(unsigned char c) {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' ||
            c >= 0x80;
@@ -771,6 +1264,58 @@ static int pxc_build_lsp_def(CBMArena *arena, const CBMDefinition *src, const ch
         dst->return_types = go_list;
     } else {
         dst->return_types = src->return_type ? cbm_arena_strdup(arena, src->return_type) : NULL;
+    }
+    /* A TS function's declared return type names its imports by their QN, so
+     * another file reads `helper(): Sec` as the imported Sec, not as `<module>.Sec`. */
+    if (dst->return_types && dst->return_types[0] && bs &&
+        (lang == CBM_LANG_TYPESCRIPT || lang == CBM_LANG_TSX) &&
+        (strcmp(label, "Function") == 0 || strcmp(label, "Method") == 0)) {
+        const char *owner = dst->receiver_type ? dst->receiver_type : dst->qualified_name;
+        const char *dot = owner ? strrchr(owner, '.') : NULL;
+        const char *scope =
+            dot ? cbm_arena_strndup(arena, owner, (size_t)(dot - owner)) : module_qn;
+        dst->return_types = pxc_ts_qualify_imported_names(arena, dst->return_types, scope, bs);
+    }
+    /* A JS/TS function's inferred return object, where it declares none. The
+     * surface probe has no scope (bs NULL) and records no shape: the stored
+     * surface then differs, so an edit to the file recomputes its importers,
+     * as it already does for a resolved base class. */
+    if ((!dst->return_types || !dst->return_types[0]) && src->ts_return_shape && bs &&
+        (lang == CBM_LANG_TYPESCRIPT || lang == CBM_LANG_TSX || lang == CBM_LANG_JAVASCRIPT)) {
+        dst->return_types = pxc_ts_resolve_return_shape(arena, src->ts_return_shape, bs);
+    }
+    /* Set with or without a scope: the surface probe must store the same flag. */
+    if (strcmp(label, "Variable") == 0 && src->extra_props &&
+        (lang == CBM_LANG_TYPESCRIPT || lang == CBM_LANG_TSX || lang == CBM_LANG_JAVASCRIPT)) {
+        for (int k = 0; src->extra_props[k] && src->extra_props[k + 1]; k += 2) {
+            if (strcmp(src->extra_props[k], "ts_opaque") == 0) {
+                dst->ts_opaque_value = true;
+            } else if (strcmp(src->extra_props[k], "ts_opaque_names") == 0) {
+                dst->ts_opaque_names = cbm_arena_strdup(arena, src->extra_props[k + 1]);
+            }
+        }
+    }
+    if (strcmp(label, "Variable") == 0 && bs &&
+        (lang == CBM_LANG_TYPESCRIPT || lang == CBM_LANG_TSX || lang == CBM_LANG_JAVASCRIPT)) {
+        const char *vt = pxc_ts_variable_value_type(arena, src, bs);
+        if (vt) {
+            dst->return_types = vt;
+        }
+    }
+    /* A TS type alias's value (`Omit<Deps, "x">`, an intersection's named parts, a
+     * bare `Base`; extra prop ts_alias_value): another file reads `deps: Core` through
+     * it (ts_lsp.c ts_register_alias_def; index v60). With a scope, each imported name
+     * is written as its QN, so the importer reads the definer's own import. */
+    if (strcmp(label, "Type") == 0 && src->extra_props &&
+        (lang == CBM_LANG_TYPESCRIPT || lang == CBM_LANG_TSX)) {
+        for (int k = 0; src->extra_props[k] && src->extra_props[k + 1]; k += 2) {
+            if (strcmp(src->extra_props[k], "ts_alias_value") == 0) {
+                const char *av = src->extra_props[k + 1];
+                dst->return_types = bs ? pxc_ts_qualify_imported_names(arena, av, module_qn, bs)
+                                       : cbm_arena_strdup(arena, av);
+                break;
+            }
+        }
     }
     const CBMDefTypeFacts *facts = src->type_facts;
     if (lang == CBM_LANG_GO && !dst->return_types && facts && facts->value_type) {
@@ -1500,6 +2045,12 @@ CBMLSPDef *cbm_pxc_collect_all_defs(const cbm_pipeline_ctx_t *ctx, CBMArena *are
                 idx += pxc_build_py_namespace_records(arena, fr, def_modules[fi], &defs[idx]);
             }
         }
+        /* TS class fields (no engine row folds them): through the import map,
+         * which is freed below. */
+        if (bs.reg &&
+            (files[fi].language == CBM_LANG_TYPESCRIPT || files[fi].language == CBM_LANG_TSX)) {
+            pxc_fold_ts_field_types(arena, fr, defs, file_start, idx, &bs);
+        }
         /* Go generic types and Python class bodies (CBMDefTypeFacts). */
         pxc_apply_type_facts(arena, fr, defs, file_start, idx, files[fi].language);
         if (files[fi].language == CBM_LANG_RUST) {
@@ -1764,6 +2315,10 @@ int cbm_pxc_build_import_map_ex(const cbm_gbuf_t *gbuf, const char *project_name
         /* An annotation-only import (#1277) binds no CALLS name: it gets no value. */
         bool binds = include_type_only ||
                      cbm_imports_local_binds_runtime_name(result ? &result->imports : NULL, local);
+        if (binds) {
+            target =
+                cbm_pipeline_ts_import_definer(gbuf, project_name, lang, result, local, target);
+        }
         char *value = binds ? pxc_import_value_qn(lang, result, local, target) : NULL;
         if (!value) {
             free(local);
@@ -3567,6 +4122,44 @@ static bool pxc_mark_import_defs(const CBMModuleDefIndex *idx, bool *selected,
                 break;
             }
             *dot = '\0';
+        }
+    }
+
+    /* TypeScript barrel / index re-export. `import { X } from './svc'` names a
+     * DIRECTORY whose index.ts carries `export * from './thing'`, so X is
+     * defined in `<import_qn>.thing` — a module the loop above can never reach,
+     * because it only walks toward SHORTER prefixes. Without this the defining
+     * module never enters the file's registry, so the receiver type cannot be
+     * resolved no matter how the QN is spelled. Barrels are idiomatic in
+     * TypeScript, so this is the common spelling rather than an edge case.
+     *
+     * Bounded deliberately: only on the !matched path, so imports that already
+     * resolve pay nothing, and a barrel costs one scan of the def array rather
+     * than widening every file's registry. Selecting a def here only makes it a
+     * CANDIDATE — the TS resolver still has to prove the symbol, and it demands
+     * a UNIQUE short-name match under the barrel, so a directory exporting two
+     * types of the same name resolves to neither instead of guessing. */
+    if (!matched && (caller_lang == CBM_LANG_TYPESCRIPT || caller_lang == CBM_LANG_TSX ||
+                     caller_lang == CBM_LANG_JAVASCRIPT)) {
+        size_t plen = strlen(import_qn);
+        for (int i = 0; i < idx->def_count; i++) {
+            const CBMLSPDef *def = &all_defs[i];
+            if (selected[i] || !def->def_module_qn) {
+                continue;
+            }
+            if (!pxc_def_lang_matches(caller_lang, def->lang)) {
+                continue;
+            }
+            /* Strictly BELOW the imported module: the '.' check stops a
+             * sibling `...svcExtra` matching barrel `...svc`. */
+            if (strncmp(def->def_module_qn, import_qn, plen) != 0 ||
+                def->def_module_qn[plen] != '.') {
+                continue;
+            }
+            selected[i] = true;
+            if (total) {
+                (*total)++;
+            }
         }
     }
     free(candidate);

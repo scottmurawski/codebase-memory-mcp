@@ -281,6 +281,7 @@ static void cr_walk_def(cr_ctx_t *c, CBMDefinition *d) {
     cr_list(c, &d->extra_props);
     cr_str(c, &d->decl_namespace);
     cr_str(c, &d->variant_key);
+    cr_str(c, &d->ts_return_shape);
     cr_str(c, &d->alias_target);
     cr_str(c, &d->mixin_refs);
     /* The type-facts record: one record, then its strings. */
@@ -390,6 +391,22 @@ static void cr_walk(cr_ctx_t *c, CBMFileResult *r) {
         cr_str(c, &r->imports.items[i].local_name);
         cr_str(c, &r->imports.items[i].module_path);
         cr_str(c, &r->imports.items[i].member);
+    }
+    cr_array(c, (void **)&r->imports.es_export_names, r->imports.es_export_count,
+             sizeof(const char *));
+    cr_str(c, &r->imports.es_default_export);
+    for (int i = 0; i < r->imports.es_export_count && r->imports.es_export_names; i++) {
+        cr_str(c, &r->imports.es_export_names[i]);
+    }
+    cr_array(c, (void **)&r->imports.es_export_locals, r->imports.es_export_count,
+             sizeof(const char *));
+    for (int i = 0; i < r->imports.es_export_count && r->imports.es_export_locals; i++) {
+        cr_str(c, &r->imports.es_export_locals[i]);
+    }
+    cr_array(c, (void **)&r->imports.es_object_refs, r->imports.es_object_ref_count * 3,
+             sizeof(const char *));
+    for (int i = 0; i < r->imports.es_object_ref_count * 3 && r->imports.es_object_refs; i++) {
+        cr_str(c, &r->imports.es_object_refs[i]);
     }
     cr_array(c, (void **)&r->scope.items, r->scope.count, sizeof(CBMScopeEvent));
     for (int i = 0; i < r->scope.count && r->scope.items; i++) {
@@ -629,6 +646,8 @@ void cbm_result_compact(CBMFileResult *result) {
     tmp.defs.cap = tmp.defs.count;
     tmp.calls.cap = tmp.calls.count;
     tmp.imports.cap = tmp.imports.count;
+    tmp.imports.es_export_cap = tmp.imports.es_export_count;
+    tmp.imports.es_object_ref_cap = tmp.imports.es_object_ref_count;
     tmp.py_namespace.cap = tmp.py_namespace.count;
     tmp.usages.cap = tmp.usages.count;
     tmp.throws.cap = tmp.throws.count;

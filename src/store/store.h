@@ -212,6 +212,13 @@ int cbm_store_get_variant_partner_files(cbm_store_t *s, const char *project,
                                         const char *const *files, int count, char ***out,
                                         int *out_count);
 
+/* Re-exporters for closure-repair routing: the files with a re-export
+ * IMPORTS edge (`export { X } from`, `export * from`; the edge carries a
+ * "reexport" key) INTO a node of any of `files`. Excludes `files`
+ * themselves. Free with cbm_store_free_dependent_files. */
+int cbm_store_get_reexporter_files(cbm_store_t *s, const char *project, const char *const *files,
+                                   int count, char ***out, int *out_count);
+
 /* Find edges whose properties contain a url_path matching the keyword. */
 int cbm_store_find_edges_by_url_path(cbm_store_t *s, const char *project, const char *keyword,
                                      cbm_edge_t **out, int *count);

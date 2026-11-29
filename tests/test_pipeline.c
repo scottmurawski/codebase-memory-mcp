@@ -5922,6 +5922,206 @@ static int incremental_caller_delete(bool legacy, cbm_incremental_route_t *route
     return full == 2 ? after : -1;
 }
 
+/* The route an incremental run took, as a word for a test's expected string. */
+static const char *inc_route_word(cbm_incremental_route_t route) {
+    switch (route) {
+    case CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR:
+        return "closure";
+    case CBM_INCREMENTAL_ROUTE_LEGACY_PARTIAL:
+        return "legacy";
+    case CBM_INCREMENTAL_ROUTE_FORCED_FULL:
+        return "full";
+    case CBM_INCREMENTAL_ROUTE_NOOP:
+        return "noop";
+    default:
+        return "none";
+    }
+}
+
+/* TS implementation dispatch (pass_semantic.c cbm_pipeline_ts_impl_dispatch)
+ * depends on the whole graph: the type's IMPLEMENTS/INHERITS links and member
+ * edges usually live in files an incremental run does not repair. So an
+ * incremental run must end with the dispatch edges a full build draws:
+ *   1. a caller's file changes, nothing else -> its dispatch edge is drawn again
+ *      (the step that needs the recompute: the repaired file holds the call but
+ *      not the link), and never onto the test file's literal (`stub.spec.ts`):
+ *      a production caller does not reach a test double;
+ *   2. the literal `satisfies` another type with the same member -> no dispatch
+ *      edge is left, though the function keeps its name (`impls.A.run`);
+ *   3. the literal stops `satisfies`-ing any type -> none either.
+ * Each step's route is part of the answer, so a step that stops reaching the
+ * route it was written for fails here instead of passing on a full rebuild.
+ * `legacy` 0 lets the router choose; 1 and 2 force the full-load route and run
+ * one step of their own (below), each from a fresh full build. Returns
+ * "full=N caller=M/<route> retyped=R/<route> unlinked=K/<route>"
+ * (legacy: "full=N <step>=M/<route>"), or NULL. */
+static char *incremental_ts_dispatch(int legacy) {
+    static char out[128];
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_tsdispatch_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        return NULL;
+    }
+    write_temp_file(tmp, "checks.ts",
+                    "export type Check = { run: () => number };\n"
+                    "export type Other = { run: () => number };\n");
+    write_temp_file(tmp, "impls.ts",
+                    "import { Check } from './checks';\n\n"
+                    "export const A = { run: () => 1 } satisfies Check;\n");
+    write_temp_file(tmp, "stub.spec.ts",
+                    "import { Check } from './checks';\n\n"
+                    "export const STUB = { run: () => 0 } satisfies Check;\n");
+    write_temp_file(tmp, "consumer.ts",
+                    "import { Check } from './checks';\n\n"
+                    "export function audit(c: Check): number {\n    return c.run();\n}\n");
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/tsdispatch.db", tmp);
+    static const char dispatched[] =
+        "SELECT COUNT(*) FROM edges WHERE type='CALLS'"
+        " AND instr(properties, '\"strategy\":\"lsp_ts_impl_dispatch\"') > 0";
+    static const char *const routed_edits[][2] = {
+        {"consumer.ts", "import { Check } from './checks';\n\n"
+                        "export function audit(c: Check): number {\n    // edited\n"
+                        "    return c.run();\n}\n"},
+        {"impls.ts", "import { Other } from './checks';\n\n"
+                     "export const A = { run: () => 1 } satisfies Other;\n"},
+        {"impls.ts", "import { Check } from './checks';\n\n"
+                     "export const A = { run: () => 1 };\n"},
+    };
+    static const char *const routed_names[] = {"caller", "retyped", "unlinked"};
+    /* The full-load route skips cross-file LSP (run_extract_resolve), so a
+     * changed caller's `c.run()` loses its `lsp_` strategy there and draws no
+     * dispatch edge; production never takes that route. What it must still do
+     * is drop a stored dispatch edge whose ends are both in unchanged files, so
+     * a full build draws none: 1, the type's member is renamed; 2, the file no
+     * longer declares any type at all. */
+    static const char *const legacy_edits[][2] = {
+        {"checks.ts", "export type Check = { go: () => number };\n"
+                      "export type Other = { run: () => number };\n"},
+        {"checks.ts", "export const NONE = 0;\n"},
+    };
+    static const char *const legacy_names[] = {"renamed", "untyped"};
+    const char *const(*edits)[2] = legacy ? &legacy_edits[legacy - 1] : routed_edits;
+    const char *const *names = legacy ? &legacy_names[legacy - 1] : routed_names;
+    int step_count = legacy ? 1 : 3;
+    int full = k8s_inc_index(tmp, db_path) == 0 ? k8s_inc_count(db_path, dispatched) : -1;
+    int len = snprintf(out, sizeof(out), "full=%d", full);
+    for (int i = 0; i < step_count; i++) {
+        write_temp_file(tmp, edits[i][0], edits[i][1]);
+#if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API
+        if (legacy) {
+            cbm_pipeline_incremental_test_force_legacy_partial_once();
+        }
+#endif
+        int n = k8s_inc_index(tmp, db_path) == 0 ? k8s_inc_count(db_path, dispatched) : -1;
+        len += snprintf(out + len, sizeof(out) - (size_t)len, " %s=%d/%s", names[i], n,
+                        inc_route_word(cbm_pipeline_incremental_test_last_route()));
+    }
+    th_rmtree(tmp);
+    return out;
+}
+
+/* mutation-checked 2026-10-20: closure-route SQL recompute skipped -> caller=0/closure red;
+ *   SQL test-double clause disabled -> caller=2/closure red (production caller reaches the
+ *   spec-file literal); legacy stale drop skipped -> renamed=1/legacy red; the old owner gate
+ *   restored -> untyped=1/legacy red. Each message names the step and route. Swapping the SQL
+ *   drop for a second draw stays green: no closure-route edit leaves a stored dispatch edge
+ *   stale with both ends unchanged (retype and unlink rebuild in full), so the drop is defensive. */
+TEST(incremental_ts_impl_dispatch_matches_full) {
+    const char *got = incremental_ts_dispatch(0);
+    ASSERT_NOT_NULL(got);
+    ASSERT_STR_EQ(got, "full=1 caller=1/closure retyped=0/full unlinked=0/full");
+#if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API
+    got = incremental_ts_dispatch(1);
+    ASSERT_NOT_NULL(got);
+    ASSERT_STR_EQ(got, "full=1 renamed=0/legacy");
+    got = incremental_ts_dispatch(2);
+    ASSERT_NOT_NULL(got);
+    ASSERT_STR_EQ(got, "full=1 untyped=0/legacy");
+#endif
+    PASS();
+}
+
+/* A list's elements name their functions by their own key, else by position
+ * (`ITEMS._1.run`), so inserting an unnamed element renames every positional one
+ * after it. An incremental run must still land on the full graph: no stored edge
+ * may keep the old positional name, or reach whichever element now holds it.
+ * The edges into the list, one per line as `caller->ITEMS.<entry>.run/strategy`,
+ * ordered, into `out`. */
+static void ts_entry_calls(const char *db_path, char *out, size_t sz) {
+    sqlite3 *db = NULL;
+    snprintf(out, sz, "<error>");
+    if (sqlite3_open_v2(db_path, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK) {
+        sqlite3_stmt *st = NULL;
+        if (sqlite3_prepare_v2(
+                db,
+                "SELECT coalesce(group_concat(p, char(10)), '') FROM (SELECT s.name || '->' || "
+                "substr(t.qualified_name, instr(t.qualified_name, 'ITEMS.')) || '/' || "
+                "json_extract(e.properties, '$.strategy') AS p FROM edges e "
+                "JOIN nodes s ON s.id = e.source_id JOIN nodes t ON t.id = e.target_id "
+                "WHERE e.type = 'CALLS' AND instr(t.qualified_name, '.ITEMS.') > 0 ORDER BY p)",
+                -1, &st, NULL) == SQLITE_OK &&
+            sqlite3_step(st) == SQLITE_ROW) {
+            snprintf(out, sz, "%s", (const char *)sqlite3_column_text(st, 0));
+        }
+        sqlite3_finalize(st);
+    }
+    sqlite3_close(db);
+}
+
+TEST(incremental_ts_list_entries_match_full) {
+    static const char lists_v1[] = "export type Item = { key?: string; run: () => number };\n"
+                                   "export const ITEMS: Item[] = [\n"
+                                   "    { run: () => 1 },\n"
+                                   "    { key: 'named', run: () => 2 },\n"
+                                   "];\n";
+    static const char lists_v2[] = "export type Item = { key?: string; run: () => number };\n"
+                                   "export const ITEMS: Item[] = [\n"
+                                   "    { run: () => 0 },\n"
+                                   "    { run: () => 1 },\n"
+                                   "    { key: 'named', run: () => 2 },\n"
+                                   "];\n";
+    static const char consumer[] = "import { ITEMS } from './lists';\n\n"
+                                   "export function all(): void {\n"
+                                   "    for (const i of ITEMS) i.run();\n}\n";
+    char inc_dir[256];
+    char full_dir[256];
+    snprintf(inc_dir, sizeof(inc_dir), "/tmp/cbm_tsentries_XXXXXX");
+    snprintf(full_dir, sizeof(full_dir), "/tmp/cbm_tsentriesf_XXXXXX");
+    if (!cbm_mkdtemp(inc_dir) || !cbm_mkdtemp(full_dir)) {
+        FAIL("tmpdir");
+    }
+    char inc_db[512];
+    char full_db[512];
+    snprintf(inc_db, sizeof(inc_db), "%s/e.db", inc_dir);
+    snprintf(full_db, sizeof(full_db), "%s/e.db", full_dir);
+    write_temp_file(inc_dir, "lists.ts", lists_v1);
+    write_temp_file(inc_dir, "consumer.ts", consumer);
+    ASSERT_EQ(k8s_inc_index(inc_dir, inc_db), 0);
+    write_temp_file(inc_dir, "lists.ts", lists_v2);
+    ASSERT_EQ(k8s_inc_index(inc_dir, inc_db), 0);
+    cbm_incremental_route_t route_id = cbm_pipeline_incremental_test_last_route();
+    const char *route = inc_route_word(route_id);
+    /* inc == full proves nothing about incremental runs if the edit went the
+     * forced-full way, so pin the route. */
+    ASSERT_EQ(route_id, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+    write_temp_file(full_dir, "lists.ts", lists_v2);
+    write_temp_file(full_dir, "consumer.ts", consumer);
+    ASSERT_EQ(k8s_inc_index(full_dir, full_db), 0);
+    char inc[1024];
+    char full[1024];
+    ts_entry_calls(inc_db, inc, sizeof(inc));
+    ts_entry_calls(full_db, full, sizeof(full));
+    fprintf(stderr, "  [tsentries] route=%s\n  inc:\n%s\n  full:\n%s\n", route, inc, full);
+    th_rmtree(inc_dir);
+    th_rmtree(full_dir);
+    ASSERT_STR_EQ(full, "all->ITEMS._0.run/lsp_ts_impl_dispatch\n"
+                        "all->ITEMS._1.run/lsp_ts_impl_dispatch\n"
+                        "all->ITEMS.named.run/lsp_ts_impl_dispatch");
+    ASSERT_STR_EQ(inc, full);
+    PASS();
+}
+
 TEST(incremental_deleted_caller_drops_its_route) {
     cbm_incremental_route_t route = CBM_INCREMENTAL_ROUTE_NONE;
     int left = incremental_caller_delete(false, &route);
@@ -16594,10 +16794,16 @@ static void write_external_import_shadow_fixture(const char *dir, int pad_files)
                     "export function buildQuery(id: string): unknown {\n"
                     "  return [eq({ id }, id), sql('select 1'), normalize(id)];\n"
                     "}\n");
-    /* No import of `eq` at all: nothing in the caller's source contradicts the
-     * guess, so the pre-existing fallback keeps its edge. */
+    /* No import or export at all: a script, whose free names may be other
+     * scripts' globals, so the pre-existing fallback keeps its edge. */
     write_temp_file(dir, "src/no-import.ts",
-                    "export function callsWithoutImport(a: string, b: string): boolean {\n"
+                    "function callsWithoutImport(a: string, b: string): boolean {\n"
+                    "  return eq(a, b);\n"
+                    "}\n");
+    /* An export but no import: an ES module, where a free `eq` is a global or
+     * an error, never another module's declaration -- so no edge. */
+    write_temp_file(dir, "src/no-import-module.ts",
+                    "export function callsFromModule(a: string, b: string): boolean {\n"
                     "  return eq(a, b);\n"
                     "}\n");
     for (int i = 0; i < pad_files; i++) {
@@ -16641,15 +16847,20 @@ static int assert_external_import_shadow_contract(const char *dir, const char *d
     if (rc == 0 && !cross_file_call_exists(s, project, "buildQuery", "normalize")) {
         rc = 6;
     }
-    /* (3) a bare call the caller never imports keeps its pre-existing edge. */
+    /* (3) a bare call in a script keeps its pre-existing edge... */
     if (rc == 0 && !cross_file_call_exists(s, project, "callsWithoutImport", "eq")) {
         rc = 7;
+    }
+    /* (4) ...and the same call in a module with no import has none. */
+    if (rc == 0 && cross_file_call_exists(s, project, "callsFromModule", "eq")) {
+        rc = 8;
     }
     cbm_store_close(s);
     cbm_pipeline_free(p);
     return rc;
 }
 
+// mutation-checked 2026-10-25: reverted cbm_js_ts_binding_excludes_target to a08787ad -> rc=8, the export-only module kept its guessed eq edge
 TEST(pipeline_external_import_shadow_not_bound_to_local_homonym_issue1355) {
     char tmp[256];
     snprintf(tmp, sizeof(tmp), "/tmp/cbm_ext_import_shadow_XXXXXX");
@@ -38791,6 +39002,8 @@ SUITE(pipeline_semantic_manifest_repro) {
     RUN_TEST(pipeline_ansible_under_deploy_sequential_pass);
     RUN_TEST(incremental_deleted_spawner_drops_its_process);
     RUN_TEST(incremental_deleted_caller_drops_its_route);
+    RUN_TEST(incremental_ts_impl_dispatch_matches_full);
+    RUN_TEST(incremental_ts_list_entries_match_full);
     RUN_TEST(incremental_docker_context_pair_deleted_takes_the_full_route);
     RUN_TEST(incremental_docker_context_directory_deleted_takes_the_full_route);
     RUN_TEST(incremental_docker_copy_reference_follows_edits);

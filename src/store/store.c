@@ -6873,6 +6873,19 @@ int cbm_store_get_variant_partner_files(cbm_store_t *s, const char *project,
                       out_count);
 }
 
+int cbm_store_get_reexporter_files(cbm_store_t *s, const char *project, const char *const *files,
+                                   int count, char ***out, int *out_count) {
+    static const char *const parts[] = {
+        "SELECT DISTINCT src.file_path FROM nodes tgt"
+        " CROSS JOIN edges e ON e.target_id = tgt.id AND e.type = 'IMPORTS'"
+        " CROSS JOIN nodes src ON e.source_id = src.id"
+        " WHERE tgt.project = ?1 AND tgt.file_path IN (",
+        ") AND instr(e.properties, '\"reexport\"') > 0 AND src.label = 'File'"
+        " AND src.file_path <> '' AND src.file_path IS NOT NULL"};
+    return file_query(s, parts, 2, "reexporter_files prepare", project, files, count, out,
+                      out_count);
+}
+
 void cbm_store_free_dependent_files(char **files, int count) {
     if (!files) {
         return;

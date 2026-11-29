@@ -3,6 +3,7 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include <string.h>
 #include "arena.h"
 #include "tree_sitter/api.h"
 
@@ -331,6 +332,13 @@ typedef struct {
      * change of all, store_impact.h follow_variant_keys). NULL on every other
      * definition. Tail field: zero-init stays valid. */
     const char *variant_key;
+    /* JS/TS only: the object an unannotated function returns, inferred by the
+     * TS resolver for other files to type `const { s } = make(); s.fn()`, as
+     * `{=name:REF;...}` (ts_lsp.c ts_publish_inferred_returns). Never the
+     * declared return_type, and never a node property: the cross-file
+     * collector resolves it into the LSP def's return text. NULL otherwise.
+     * Tail field: zero-init stays valid. */
+    const char *ts_return_shape;
     /* Go only (#2033): the raw aliased type text of an identity alias
      * `type A = B` ("B"). Carried to the cross-file registries so a method
      * call on A from another file follows the alias to B's method set. NULL
@@ -521,18 +529,35 @@ typedef struct {
     const char *member;      // ES named import: the exported name the local binds (`get` in
                              // `import { get as navigate } from "axios"`); NULL otherwise
     bool is_default;         // ES default import (`import X from "Y"`), JS/TS only (#1916)
+    bool is_namespace;       // ES namespace import (`import * as X from "Y"`), JS/TS only. Set
+                             // by the extractor itself: a member-less record is NOT enough to
+                             // say so (a re-export path record and a require() look the same).
+    bool export_from;        // JS/TS: the module-dependency record of `export ... from "./x"`
+                             // (local_name `x`, no member). It binds NO local name: a file's own
+                             // `import { x }` must not share its import-map key with it.
     bool type_checking_only; // Python: inside a module-level `if TYPE_CHECKING:` block --
                              // binds the name for annotations, never at runtime (#1277)
+    bool reexport;           // ES `export { member as local_name } from "Y"` (member "*" for
+                             // `export * from "Y"`): what this module EXPORTS from Y. It binds
+                             // no local name, so no CALLS import map uses it; import
+                             // resolution follows it to the defining module.
     CBMImportKind kind;      // syntax-specific import kind, when needed for resolution
 } CBMImport;
 
 /* True when an import binds its local name at runtime. A Python import under
  * `if TYPE_CHECKING:` exists for annotations only: a call through that name
  * cannot happen, so no CALLS import map may bind it (an import_map edge
- * through it would be fabricated by construction). THE one rule every CALLS
- * import-map builder applies. */
+ * through it would be fabricated by construction). An ES re-export binds no
+ * local name at all. THE one rule every CALLS import-map builder applies. */
 static inline bool cbm_import_binds_runtime_name(const CBMImport *imp) {
-    return imp && !imp->type_checking_only;
+    return imp && !imp->type_checking_only && !imp->reexport && !imp->export_from;
+}
+
+/* JS/TS: a dynamic `import('<spec>')`, recorded under the synthetic local
+ * `import(<spec>)` (extract_imports.c process_es_dynamic_import). Unlike a
+ * top-level import it does not make a file an ES module. */
+static inline bool cbm_import_is_es_dynamic(const CBMImport *imp) {
+    return imp && imp->local_name && strncmp(imp->local_name, "import(", 7) == 0;
 }
 
 /* Content-only ordered Python namespace facts; no resolved target identities.
@@ -792,6 +817,29 @@ typedef struct {
     CBMImport *items;
     int count;
     int cap;
+    bool es_module_syntax; // JS/TS: the file has an `import` or `export` statement, so it is an
+                           // ES module even with no import -- its free names are globals or its
+                           // own, never another file's. Read by the JS/TS name-binding guard.
+    // JS/TS: names a top-level `export { x as X }` / `export { X }` (no `from`) or a
+    // destructured `export const { X } = o` exports. Such a name shadows any
+    // `export * from` of the same name, so the re-export walk must not look past it.
+    const char **es_export_names;
+    // Parallel to es_export_names: for a local rename `export { x as X }`, the local
+    // name x (so the re-export walk can reach the declaration X names); NULL otherwise.
+    const char **es_export_locals;
+    int es_export_count;
+    int es_export_cap;
+    // JS/TS: the name of the declaration a top-level `export default` names --
+    // `export default function X`, `export default class X`, `export default X;`
+    // or `export { X as default }`. NULL for an anonymous default or none. Lets
+    // `import Y from` and `export { default as Y } from` reach X.
+    const char *es_default_export;
+    // JS/TS: a top-level `const X = { k: fn, fn2 }` (exported or not): the functions its
+    // keys name, flat (X, k, fn) triples, so `X.k()` reaches fn and not a same-named
+    // function of the module. es_object_ref_count counts triples.
+    const char **es_object_refs;
+    int es_object_ref_count;
+    int es_object_ref_cap;
 } CBMImportArray;
 
 /* Scope facts (extract_scope.c): what one file defines and includes, in
@@ -1294,6 +1342,9 @@ typedef struct {
      * POD section index. */
     void *doc_memo;
     void *doc_pod_index;
+    /* A JS/TS file's top-level names (extract_defs.c ts_value_index_of), NULL until first
+     * used, allocated in `arena`. */
+    void *ts_value_index;
     /* Markdown: the settled names of the file's headings (extract_defs.c),
      * NULL until the first heading; allocated in `scratch`. */
     void *md_headings;
@@ -1314,6 +1365,9 @@ typedef struct {
      * The core never reads, interprets or frees it. It is the only place for
      * such state: a static or thread-local cache is not. */
     void *doclink_state;
+    /* The property names of this file's member calls, sorted (extract_defs.c
+     * ts_member_calls): NULL until first used, allocated in `scratch`. */
+    void *ts_member_calls;
     /* C#: the first named file-scoped namespace among the children of the
      * tree top cs_file_ns_top (extract_defs.c), found once per file. */
     const void *cs_file_ns_top;

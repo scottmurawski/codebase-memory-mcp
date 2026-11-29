@@ -268,19 +268,94 @@ static char *extract_constructor_callee(CBMArena *a, TSNode node, const char *so
     return NULL;
 }
 
-// Try common field-based callee resolution (function, name, method fields).
-static TSNode unwrap_await_callee(TSNode node) {
-    if (ts_node_is_null(node) || strcmp(ts_node_type(node), "await_expression") != 0 ||
-        ts_node_named_child_count(node) == 0) {
-        return node;
+// JS/TS: undo tree-sitter-typescript's prefix-operator misparse of a call. A call carrying an
+// explicit type argument under a prefix operator -- `await this.svc.get<T>(k)`,
+// `!this.svc.has<T>(k)` -- parses with the operator INSIDE the call:
+// `call_expression { function: await_expression { member_expression }, type_arguments, ... }`.
+// No callee field kind matches a unary node, so the call was never extracted and the TS-LSP
+// resolution of it (which undoes the same shape in ts_call_callee) had nothing to join to: no
+// CALLS edge. unwrap_await_callee below (#2242) covers `await` on the generic field path for
+// every language; this covers the unary operators (`!`, `void`, `typeof`, `-`) too, and runs
+// first for JS/TS so both paths agree. Returns the real callee, or a null node when the shape
+// is absent. The unwrap is unconditional because an unparenthesized prefix operator can never
+// be a callee.
+static TSNode js_ts_prefix_misparsed_callee(CBMLanguage lang, TSNode call) {
+    if (lang != CBM_LANG_JAVASCRIPT && lang != CBM_LANG_TYPESCRIPT && lang != CBM_LANG_TSX &&
+        lang != CBM_LANG_ARKTS) {
+        return (TSNode){0};
     }
-    return ts_node_named_child(node, 0);
+    if (strcmp(ts_node_type(call), "call_expression") != 0) {
+        return (TSNode){0};
+    }
+    TSNode fn = ts_node_child_by_field_name(call, TS_FIELD("function"));
+    if (ts_node_is_null(fn)) {
+        return (TSNode){0};
+    }
+    const char *fk = ts_node_type(fn);
+    if (strcmp(fk, "await_expression") != 0 && strcmp(fk, "unary_expression") != 0) {
+        return (TSNode){0};
+    }
+    return ts_node_named_child(fn, 0);
 }
 
-static char *extract_callee_from_fields(CBMArena *a, TSNode node, const char *source) {
+// Try common field-based callee resolution (function, name, method fields).
+/* TS callee wrappers that do not change what is called: `ports.listFiles!(p)` (a
+ * non-null assertion) and `(ports.listFiles as Fn)(p)` (a cast in parentheses). The
+ * member or name inside is the callee, as the TS resolver reads it (ts_call_callee).
+ * A parenthesized form counts when a member is inside, or, in the JS/TS family, a name
+ * under a TS-only wrapper: `(f as Fn)()`, `(<Fn>f)()` and `(f!)()` call `f`. Plain
+ * parentheses around a name are left alone, because that kind is not TS-only, and C#'s
+ * `(f as Action)()` is no call of a method `f`: a method group cannot be cast with `as`. */
+static TSNode unwrap_ts_callee_wrappers(CBMLanguage lang, TSNode node) {
+    if (ts_node_is_null(node)) {
+        return node;
+    }
+    const char *top = ts_node_type(node);
+    bool non_null = strcmp(top, "non_null_expression") == 0;
+    if (!non_null && strcmp(top, "parenthesized_expression") != 0) {
+        return node;
+    }
+    TSNode in = node;
+    bool cast = false;
+    while (!ts_node_is_null(in) && ts_node_named_child_count(in) > 0) {
+        const char *k = ts_node_type(in);
+        /* `<T>x`: the first child is `<T>`, the last the operand. */
+        bool angle = strcmp(k, "type_assertion") == 0;
+        bool cast_kind = angle || strcmp(k, "as_expression") == 0 ||
+                         strcmp(k, "satisfies_expression") == 0 ||
+                         strcmp(k, "non_null_expression") == 0;
+        if (!cast_kind && strcmp(k, "parenthesized_expression") != 0) {
+            break;
+        }
+        cast = cast || cast_kind;
+        in = ts_node_named_child(in, angle ? ts_node_named_child_count(in) - 1 : 0);
+    }
+    if (ts_node_is_null(in)) {
+        return node;
+    }
+    const char *ik = ts_node_type(in);
+    bool js_ts = lang == CBM_LANG_JAVASCRIPT || lang == CBM_LANG_TYPESCRIPT ||
+                 lang == CBM_LANG_TSX || lang == CBM_LANG_ARKTS;
+    if (strcmp(ik, "member_expression") == 0 ||
+        ((non_null || (cast && js_ts)) && strcmp(ik, "identifier") == 0)) {
+        return in;
+    }
+    return node;
+}
+
+static TSNode unwrap_await_callee(CBMLanguage lang, TSNode node) {
+    if (ts_node_is_null(node) || strcmp(ts_node_type(node), "await_expression") != 0 ||
+        ts_node_named_child_count(node) == 0) {
+        return unwrap_ts_callee_wrappers(lang, node);
+    }
+    return unwrap_ts_callee_wrappers(lang, ts_node_named_child(node, 0));
+}
+
+static char *extract_callee_from_fields(CBMArena *a, TSNode node, const char *source,
+                                        CBMLanguage lang) {
     // Try "function" field
     TSNode func_node = ts_node_child_by_field_name(node, TS_FIELD("function"));
-    func_node = unwrap_await_callee(func_node);
+    func_node = unwrap_await_callee(lang, func_node);
     if (!ts_node_is_null(func_node)) {
         const char *fk = ts_node_type(func_node);
         if (strcmp(fk, "selector_expression") == 0) {
@@ -2758,8 +2833,17 @@ static char *extract_callee_name(CBMArena *a, TSNode node, const char *source, C
         }
     }
 
+    TSNode misparsed = js_ts_prefix_misparsed_callee(lang, node);
+    if (!ts_node_is_null(misparsed)) {
+        const char *mk = ts_node_type(misparsed);
+        if (strcmp(mk, "identifier") == 0 || strcmp(mk, "member_expression") == 0) {
+            return cbm_node_text(a, misparsed, source);
+        }
+        return NULL;
+    }
+
     // Try common field-based resolution first
-    char *name = extract_callee_from_fields(a, node, source);
+    char *name = extract_callee_from_fields(a, node, source, lang);
     if (name) {
         return name;
     }
@@ -4787,6 +4871,11 @@ static TSNode language_specific_callee_expr(CBMLanguage language, TSNode node) {
         return (TSNode){0};
     }
 
+    TSNode misparsed = js_ts_prefix_misparsed_callee(language, node);
+    if (!ts_node_is_null(misparsed)) {
+        return misparsed;
+    }
+
     return primary_callee_expr(node);
 }
 
@@ -4930,7 +5019,7 @@ static CBMPrimaryCalleeSelection select_primary_callee(CBMExtractCtx *ctx, TSNod
 
     TSNode callee_node = ctx->language == CBM_LANG_SWIFT ? swift_call_base(node) : node;
     selection.expr = language_specific_callee_expr(ctx->language, callee_node);
-    selection.expr = unwrap_await_callee(selection.expr);
+    selection.expr = unwrap_await_callee(ctx->language, selection.expr);
     if (is_dynamic_callee_expr(ctx, selection.expr)) {
         selection.expr = (TSNode){0};
         return selection;
@@ -4947,6 +5036,19 @@ static bool primary_callee_name_is_allowed(const CBMExtractCtx *ctx,
     if (!cbm_is_keyword(callee->name, ctx->language) ||
         cbm_is_resolvable_builtin(callee->name, ctx->language)) {
         return true;
+    }
+    /* JS/TS contextual keywords are ordinary binding names (`const as = (who) =>
+     * clients[who]`, `const of = (...)`, `const { get } = api`): a bare call to one
+     * parses as a call through an identifier, which a reserved word never does. */
+    if ((ctx->language == CBM_LANG_JAVASCRIPT || ctx->language == CBM_LANG_TYPESCRIPT ||
+         ctx->language == CBM_LANG_TSX || ctx->language == CBM_LANG_ARKTS) &&
+        !ts_node_is_null(callee->expr) && strcmp(ts_node_type(callee->expr), "identifier") == 0) {
+        static const char *const contextual[] = {"as", "of", "get", "set", "from", "async", NULL};
+        for (const char *const *k = contextual; *k; k++) {
+            if (strcmp(callee->name, *k) == 0) {
+                return true;
+            }
+        }
     }
     /* CSS function names occupy a grammar-proven callable role. Generic keyword
      * vocabulary includes `var`, but that must not erase `var(...)`. */
@@ -5122,7 +5224,10 @@ CBMInvocationDescriptor handle_calls(CBMExtractCtx *ctx, TSNode node, const CBML
             if ((ctx->language == CBM_LANG_JAVASCRIPT || ctx->language == CBM_LANG_TYPESCRIPT ||
                  ctx->language == CBM_LANG_TSX || ctx->language == CBM_LANG_ARKTS) &&
                 strcmp(ts_node_type(node), "call_expression") == 0) {
-                TSNode fn = ts_node_child_by_field_name(node, TS_FIELD("function"));
+                TSNode fn = js_ts_prefix_misparsed_callee(ctx->language, node);
+                if (ts_node_is_null(fn)) {
+                    fn = ts_node_child_by_field_name(node, TS_FIELD("function"));
+                }
                 if (!ts_node_is_null(fn) && strcmp(ts_node_type(fn), "member_expression") == 0) {
                     TSNode obj = ts_node_child_by_field_name(fn, TS_FIELD("object"));
                     if (!ts_node_is_null(obj)) {

@@ -1852,8 +1852,12 @@ static double edge_props_confidence(const char *props_json) {
  * associative — the outcome is independent of arrival order:
  *   1. higher "confidence" wins, which also enforces the intended precedence
  *      that an LSP-resolved call outranks a textual match;
- *   2. on equal confidence, the lexicographically greater blob wins, giving a
- *      deterministic choice between otherwise equal candidates.
+ *   2. on equal confidence, a blob naming an ES re-export ("reexport") wins:
+ *      `export { X } from './X'` records the module dependency (local_name
+ *      "X", from the path) AND the re-export of X, under one IMPORTS key,
+ *      and only the re-export lets an import through the barrel reach X;
+ *   3. then the lexicographically greater blob wins, giving a deterministic
+ *      choice between otherwise equal candidates.
  * An empty or absent incoming blob never displaces stored properties. */
 static bool edge_props_should_replace(const char *existing_json, const char *incoming_json) {
     if (!incoming_json || strcmp(incoming_json, "{}") == 0) {
@@ -1866,6 +1870,11 @@ static bool edge_props_should_replace(const char *existing_json, const char *inc
     double cur = edge_props_confidence(existing_json);
     if (inc != cur) {
         return inc > cur;
+    }
+    bool inc_rx = strstr(incoming_json, "\"reexport\":") != NULL;
+    bool cur_rx = strstr(existing_json, "\"reexport\":") != NULL;
+    if (inc_rx != cur_rx) {
+        return inc_rx;
     }
     return strcmp(incoming_json, existing_json) > 0;
 }

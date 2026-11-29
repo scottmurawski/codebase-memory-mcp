@@ -439,6 +439,70 @@ TEST(version_cohort_exclusive_activation_blocks_and_is_blocked_by_participants) 
     PASS();
 }
 
+/* An idle process polls maintenance presence for its whole life. Re-proving
+ * the lock path on every poll reopened every ancestor folder (on Windows) four
+ * times a second per process; the long-lived observer proves it once per
+ * interval and probes the validated handle in between, and that cheap probe
+ * must still see a maintenance request the moment it is made. */
+TEST(version_cohort_maintenance_observer_reproves_path_once_per_interval) {
+    version_cohort_fixture_t fixture;
+    ASSERT_TRUE(version_cohort_fixture_start(&fixture, "observer"));
+    cbm_version_cohort_manager_t *observer_manager =
+        cbm_version_cohort_manager_new(fixture.endpoint);
+    cbm_version_cohort_manager_t *activation_manager =
+        cbm_version_cohort_manager_new(fixture.endpoint);
+    ASSERT_NOT_NULL(observer_manager);
+    ASSERT_NOT_NULL(activation_manager);
+
+    cbm_version_cohort_maintenance_observer_t *observer =
+        cbm_version_cohort_maintenance_observer_new(observer_manager, 60000U);
+    ASSERT_NOT_NULL(observer);
+    int absent_polls = 0;
+    for (int i = 0; i < 20; i++) {
+        if (cbm_version_cohort_maintenance_observer_poll(observer) ==
+            CBM_VERSION_COHORT_MAINTENANCE_ABSENT) {
+            absent_polls++;
+        }
+    }
+    ASSERT_EQ(absent_polls, 20);
+    ASSERT_EQ(cbm_version_cohort_maintenance_observer_full_checks(observer), 1U);
+
+    /* The kept handle holds no lock between polls: activation is not blocked. */
+    cbm_version_cohort_lease_t *activation = NULL;
+    ASSERT_EQ(cbm_version_cohort_reserve_exclusive(activation_manager, cbm_now_ms() + 2000U,
+                                                   &activation),
+              CBM_VERSION_COHORT_OK);
+    ASSERT_NOT_NULL(activation);
+    ASSERT_EQ(cbm_version_cohort_maintenance_observer_poll(observer),
+              CBM_VERSION_COHORT_MAINTENANCE_REQUESTED);
+    ASSERT_EQ(cbm_version_cohort_maintenance_observer_full_checks(observer), 1U);
+    version_cohort_release(&activation);
+    ASSERT_EQ(cbm_version_cohort_maintenance_observer_poll(observer),
+              CBM_VERSION_COHORT_MAINTENANCE_ABSENT);
+    ASSERT_EQ(cbm_version_cohort_maintenance_observer_full_checks(observer), 1U);
+
+    /* The observer is a manager registration until freed. */
+    ASSERT_EQ(cbm_version_cohort_manager_free(&observer_manager), CBM_PRIVATE_FILE_LOCK_BUSY);
+    ASSERT_EQ(cbm_version_cohort_maintenance_observer_free(&observer), CBM_PRIVATE_FILE_LOCK_OK);
+    ASSERT_NULL(observer);
+
+    /* A zero interval re-proves the path on every poll. */
+    cbm_version_cohort_maintenance_observer_t *strict =
+        cbm_version_cohort_maintenance_observer_new(observer_manager, 0U);
+    ASSERT_NOT_NULL(strict);
+    for (int i = 0; i < 3; i++) {
+        ASSERT_EQ(cbm_version_cohort_maintenance_observer_poll(strict),
+                  CBM_VERSION_COHORT_MAINTENANCE_ABSENT);
+    }
+    ASSERT_EQ(cbm_version_cohort_maintenance_observer_full_checks(strict), 3U);
+    ASSERT_EQ(cbm_version_cohort_maintenance_observer_free(&strict), CBM_PRIVATE_FILE_LOCK_OK);
+
+    version_cohort_manager_close(&activation_manager);
+    version_cohort_manager_close(&observer_manager);
+    version_cohort_fixture_finish(&fixture);
+    PASS();
+}
+
 TEST(version_cohort_mutation_intent_fails_new_admission_and_spans_lease) {
     version_cohort_fixture_t fixture;
     ASSERT_TRUE(version_cohort_fixture_start(&fixture, "mutation-intent"));
@@ -1090,6 +1154,7 @@ SUITE(version_cohort) {
     RUN_TEST(version_cohort_conflict_is_retried_until_the_deadline);
     RUN_TEST(version_cohort_conflict_waiter_is_admitted_when_the_holder_leaves);
     RUN_TEST(version_cohort_exclusive_activation_blocks_and_is_blocked_by_participants);
+    RUN_TEST(version_cohort_maintenance_observer_reproves_path_once_per_interval);
     RUN_TEST(version_cohort_mutation_intent_fails_new_admission_and_spans_lease);
     RUN_TEST(version_cohort_mutation_waits_for_every_lifetime_participant);
     RUN_TEST(version_cohort_mutation_timeout_releases_all_guards);

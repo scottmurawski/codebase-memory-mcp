@@ -4,6 +4,7 @@
 #include "foundation/compat.h"
 #include "foundation/compat_thread.h"
 #include "foundation/log.h"
+#include "foundation/mem_core.h"
 #include "foundation/platform.h"
 #include "foundation/private_file_lock_internal.h"
 
@@ -811,6 +812,116 @@ cbm_version_cohort_maintenance_presence_t cbm_version_cohort_maintenance_presenc
 cbm_version_cohort_maintenance_presence_t cbm_version_cohort_maintenance_presence_terminal(
     cbm_version_cohort_manager_t *manager) {
     return version_cohort_maintenance_presence_internal(manager, true);
+}
+
+struct cbm_version_cohort_maintenance_observer {
+    cbm_version_cohort_manager_t *manager;
+    /* Validated handle on the maintenance file, open but never locked between
+     * probes (cbm_private_file_lock_unlock_retain). */
+    cbm_private_file_lock_t *retained;
+    uint64_t reprove_at_ms;
+    uint32_t reprove_interval_ms;
+    uint64_t full_checks;
+};
+
+cbm_version_cohort_maintenance_observer_t *cbm_version_cohort_maintenance_observer_new(
+    cbm_version_cohort_manager_t *manager, uint32_t reprove_interval_ms) {
+    if (!manager) {
+        return NULL;
+    }
+    cbm_version_cohort_maintenance_observer_t *observer =
+        cbm_calloc(CBM_MEM_CLASS_OTHER, sizeof(*observer));
+    if (!observer) {
+        return NULL;
+    }
+    if (!version_cohort_manager_register(manager)) {
+        cbm_free(CBM_MEM_CLASS_OTHER, observer);
+        return NULL;
+    }
+    observer->manager = manager;
+    observer->reprove_interval_ms = reprove_interval_ms;
+    return observer;
+}
+
+/* Terminal contract, as for cbm_version_cohort_maintenance_presence_terminal:
+ * never logs or flushes; any cleanup failure returns MAINTENANCE_IO and leaves
+ * the native handle process-owned for the caller's immediate exit. */
+cbm_version_cohort_maintenance_presence_t cbm_version_cohort_maintenance_observer_poll(
+    cbm_version_cohort_maintenance_observer_t *observer) {
+    if (!observer || !observer->manager) {
+        return CBM_VERSION_COHORT_MAINTENANCE_UNSAFE;
+    }
+    if (observer->retained && cbm_now_ms() < observer->reprove_at_ms) {
+        cbm_private_file_lock_status_t probe =
+            cbm_private_file_lock_probe_retained(observer->retained);
+        if (probe == CBM_PRIVATE_FILE_LOCK_OK) {
+            return CBM_VERSION_COHORT_MAINTENANCE_ABSENT;
+        }
+        if (probe == CBM_PRIVATE_FILE_LOCK_BUSY) {
+            return CBM_VERSION_COHORT_MAINTENANCE_REQUESTED;
+        }
+        /* Anything else: drop the handle and re-prove the path below. */
+    }
+    if (observer->retained && (version_cohort_lock_release_until(
+                                   &observer->retained, version_cohort_deadline_after(
+                                                            VERSION_COHORT_CLEANUP_TIMEOUT_MS)) !=
+                                   CBM_PRIVATE_FILE_LOCK_OK ||
+                               observer->retained)) {
+        return CBM_VERSION_COHORT_MAINTENANCE_IO;
+    }
+
+    /* Full validation: the same SH probe as the one-shot observer, but on
+     * success the validated handle is kept for the cheap probes above. */
+    observer->full_checks++;
+    cbm_private_file_lock_t *fresh = NULL;
+    cbm_private_file_lock_status_t status = cbm_private_file_lock_try_acquire(
+        observer->manager->directory, VERSION_COHORT_MAINTENANCE_FILE, CBM_PRIVATE_FILE_LOCK_SH,
+        &fresh);
+    cbm_version_cohort_maintenance_presence_t presence = CBM_VERSION_COHORT_MAINTENANCE_IO;
+    if (status == CBM_PRIVATE_FILE_LOCK_OK && fresh) {
+        if (cbm_private_file_lock_unlock_retain(fresh) == CBM_PRIVATE_FILE_LOCK_OK) {
+            observer->retained = fresh;
+            observer->reprove_at_ms = version_cohort_deadline_after(observer->reprove_interval_ms);
+            return CBM_VERSION_COHORT_MAINTENANCE_ABSENT;
+        }
+    } else if (status == CBM_PRIVATE_FILE_LOCK_BUSY) {
+        presence = CBM_VERSION_COHORT_MAINTENANCE_REQUESTED;
+    } else if (status == CBM_PRIVATE_FILE_LOCK_UNSAFE) {
+        presence = CBM_VERSION_COHORT_MAINTENANCE_UNSAFE;
+    }
+    if (fresh && (version_cohort_lock_release_until(
+                      &fresh, version_cohort_deadline_after(VERSION_COHORT_CLEANUP_TIMEOUT_MS)) !=
+                      CBM_PRIVATE_FILE_LOCK_OK ||
+                  fresh)) {
+        return CBM_VERSION_COHORT_MAINTENANCE_IO;
+    }
+    return presence;
+}
+
+uint64_t cbm_version_cohort_maintenance_observer_full_checks(
+    const cbm_version_cohort_maintenance_observer_t *observer) {
+    return observer ? observer->full_checks : 0;
+}
+
+cbm_private_file_lock_status_t cbm_version_cohort_maintenance_observer_free(
+    cbm_version_cohort_maintenance_observer_t **observer_io) {
+    if (!observer_io || !*observer_io) {
+        return CBM_PRIVATE_FILE_LOCK_IO;
+    }
+    cbm_version_cohort_maintenance_observer_t *observer = *observer_io;
+    if (observer->retained && (version_cohort_lock_release_until(
+                                   &observer->retained, version_cohort_deadline_after(
+                                                            VERSION_COHORT_CLEANUP_TIMEOUT_MS)) !=
+                                   CBM_PRIVATE_FILE_LOCK_OK ||
+                               observer->retained)) {
+        return CBM_PRIVATE_FILE_LOCK_IO;
+    }
+    if (!version_cohort_manager_unregister(observer->manager)) {
+        return CBM_PRIVATE_FILE_LOCK_IO;
+    }
+    cbm_free(CBM_MEM_CLASS_OTHER, observer);
+    *observer_io = NULL;
+    return CBM_PRIVATE_FILE_LOCK_OK;
 }
 
 cbm_version_cohort_status_t cbm_version_cohort_daemon_claim_acquire(

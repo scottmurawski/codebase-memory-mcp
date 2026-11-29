@@ -1699,6 +1699,64 @@ static char *resolve_backslash_prefix(CBMHashTable *map, const char *module_path
     return NULL;
 }
 
+/* True when the project holds the file `base` + one of the JS/TS extensions. */
+static bool js_project_has_file(const cbm_pipeline_ctx_t *ctx, const char *base) {
+    static const char *const exts[] = {".ts",  ".tsx", ".js",  ".jsx",
+                                       ".mts", ".cts", ".mjs", ".cjs"};
+    char rel[CBM_SZ_1K];
+    for (size_t i = 0; i < sizeof(exts) / sizeof(exts[0]); i++) {
+        if (snprintf(rel, sizeof(rel), "%s%s", base, exts[i]) >= (int)sizeof(rel)) {
+            return false;
+        }
+        if (cbm_pipeline_find_by_computed_qn(ctx->gbuf, ctx->project_name, rel, "__file__")) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* True when `x/index` is a FOLDER with an index file of its own and no file `x/index.ts`
+ * sits beside it (a file wins over a folder, as Node resolves it): `x.index` is then a real
+ * module, `x/index/index.tsx`, and dropping the segment lands on its parent (index v71). */
+static bool js_index_is_a_folder(const cbm_pipeline_ctx_t *ctx, const char *path) {
+    if (!ctx->gbuf || js_project_has_file(ctx, path)) {
+        return false;
+    }
+    char nested[CBM_SZ_1K];
+    if (snprintf(nested, sizeof(nested), "%s/index", path) >= (int)sizeof(nested)) {
+        return false;
+    }
+    return js_project_has_file(ctx, nested);
+}
+
+/* `./x/index` names what `./x` names. An index file's declarations drop `index` from
+ * their QNs (fqn.c strip_init_or_index: `x/index.ts` declares `x.go`), so an import that
+ * keeps the segment reaches `x.index.go`, which is nothing. JS and TS importers only: a
+ * Python `.index` is a real module and has no slash here, and a stylesheet's `./index`
+ * names a sibling file. */
+static void js_drop_index_segment(const cbm_pipeline_ctx_t *ctx, char *path,
+                                  const char *source_rel) {
+    static const char tail[] = "/index";
+    size_t tl = sizeof(tail) - 1;
+    if (!path || !source_rel) {
+        return;
+    }
+    CBMLanguage lang = cbm_language_for_filename(source_rel);
+    if (lang != CBM_LANG_JAVASCRIPT && lang != CBM_LANG_TYPESCRIPT && lang != CBM_LANG_TSX &&
+        lang != CBM_LANG_ARKTS && lang != CBM_LANG_VUE && lang != CBM_LANG_SVELTE &&
+        lang != CBM_LANG_ASTRO) {
+        return;
+    }
+    size_t n = strlen(path);
+    if (n > tl && strcmp(path + n - tl, tail) == 0) {
+        if (!js_index_is_a_folder(ctx, path)) {
+            path[n - tl] = '\0';
+        }
+    } else if (strcmp(path, "index") == 0 && !js_index_is_a_folder(ctx, path)) {
+        path[0] = '\0';
+    }
+}
+
 /* Map an alias-resolved file path to its module QN. Explicit JS/TS and
  * JSON extensions name a module even when a dotted-name module also exists.
  * For another indexed extension a QN alone proves nothing: filename dots and
@@ -1779,6 +1837,7 @@ char *cbm_pipeline_resolve_module(const cbm_pipeline_ctx_t *ctx, const char *sou
          * extension.  Treat the remaining path as a module path verbatim so a
          * dotted extensionless basename such as `featureX.engine` is not
          * stripped a second time by cbm_pipeline_fqn_module. */
+        js_drop_index_segment(ctx, resolved, source_rel);
         char *qn = cbm_pipeline_fqn_folder(ctx->project_name, resolved);
         free(resolved);
         return qn;
@@ -1792,6 +1851,10 @@ char *cbm_pipeline_resolve_module(const cbm_pipeline_ctx_t *ctx, const char *sou
         if (amap) {
             char *aliased = cbm_path_alias_resolve(amap, module_path);
             if (aliased) {
+                /* `@/x/index` names what `@/x` names (js_drop_index_segment);
+                 * alias_module_qn then keeps a dotted basename
+                 * (`@/auth/roles.decorator`) whole. */
+                js_drop_index_segment(ctx, aliased, source_rel);
                 char *qn = alias_module_qn(ctx, module_path, aliased);
                 free(aliased);
                 return qn;
@@ -2001,8 +2064,8 @@ bool cbm_python_import_path_matches_qn(const char *module_path, const char *name
  * internal binding is never judged here -- a project module can re-export a
  * name from anywhere -- and a chain consistent with the target (src/ layout)
  * keeps the edge. `gbuf` NULL means "no IMPORTS edges" (all external). */
-static bool python_import_local_materialized(const cbm_gbuf_t *gbuf, const char *project_name,
-                                             const char *rel_path, const char *local_name) {
+static bool import_local_materialized(const cbm_gbuf_t *gbuf, const char *project_name,
+                                      const char *rel_path, const char *local_name) {
     if (!gbuf || !rel_path) {
         return false;
     }
@@ -2020,6 +2083,101 @@ static bool python_import_local_materialized(const cbm_gbuf_t *gbuf, const char 
     for (int i = 0; i < edge_count; i++) {
         if (edges[i]->properties_json && strstr(edges[i]->properties_json, needle)) {
             return true;
+        }
+    }
+    return false;
+}
+
+/* Adds `file` to the walk's list unless it is there; false when the list is
+ * full, which the walk reads as "cannot rule anything out". */
+static bool reach_add_file(const char **files, int *count, int max, const char *file) {
+    for (int i = 0; i < *count; i++) {
+        if (strcmp(files[i], file) == 0) {
+            return true;
+        }
+    }
+    if (*count >= max) {
+        return false;
+    }
+    files[(*count)++] = file;
+    return true;
+}
+
+/* The file an IMPORTS edge onto `to` reads: the node's own file, or for a
+ * Folder (`export * from "./dir"`) the folder's index file. NULL when neither
+ * names a file the graph holds. */
+static const char *reach_landing_file(const cbm_gbuf_t *gbuf, const char *project_name,
+                                      const cbm_gbuf_node_t *to, char *buf, size_t buf_len) {
+    if (!to->file_path) {
+        return NULL;
+    }
+    if (!to->label || strcmp(to->label, "Folder") != 0) {
+        return to->file_path;
+    }
+    static const char *const index_files[] = {"index.ts", "index.tsx", "index.mts", "index.cts",
+                                              "index.js", "index.jsx", "index.mjs", "index.cjs"};
+    for (size_t i = 0; i < sizeof(index_files) / sizeof(index_files[0]); i++) {
+        if (snprintf(buf, buf_len, "%s/%s", to->file_path, index_files[i]) >= (int)buf_len) {
+            return NULL;
+        }
+        char *file_qn = cbm_pipeline_fqn_compute(project_name, buf, "__file__");
+        const cbm_gbuf_node_t *file_node = file_qn ? cbm_gbuf_find_by_qn(gbuf, file_qn) : NULL;
+        safe_free(file_qn);
+        if (file_node && file_node->file_path) {
+            return file_node->file_path;
+        }
+    }
+    return NULL;
+}
+
+/* Whether `target_file` is reachable over IMPORTS edges from where this file's
+ * import of `local_name` landed: that node's file (a Folder's index file), then
+ * every file it imports, breadth-first. Every unknown answers "reachable" -- a
+ * landing node with no file, a file the graph does not hold, more files than
+ * the walk holds -- because the caller may only rule out what it has shown
+ * cannot be reached. */
+static bool js_ts_import_reaches_file(const cbm_gbuf_t *gbuf, const char *project_name,
+                                      const char *rel_path, const char *local_name,
+                                      const char *target_file) {
+    enum { JS_TS_REACH_MAX = 256 };
+    const char *files[JS_TS_REACH_MAX];
+    int count = 0;
+    char needle[CBM_SZ_256];
+    snprintf(needle, sizeof(needle), "\"local_name\":\"%s\"", local_name);
+    const char *from = rel_path;
+    for (int head = -1; head < count; head++) {
+        if (head >= 0) {
+            from = files[head];
+            if (strcmp(from, target_file) == 0) {
+                return true;
+            }
+        }
+        char *file_qn = cbm_pipeline_fqn_compute(project_name, from, "__file__");
+        const cbm_gbuf_node_t *file_node = file_qn ? cbm_gbuf_find_by_qn(gbuf, file_qn) : NULL;
+        safe_free(file_qn);
+        if (!file_node) {
+            return true; /* a file the graph does not hold: its imports are unknown */
+        }
+        const cbm_gbuf_edge_t **edges = NULL;
+        int edge_count = 0;
+        if (cbm_gbuf_find_edges_by_source_type(gbuf, file_node->id, "IMPORTS", &edges,
+                                               &edge_count) != 0) {
+            continue; /* no imports: a leaf */
+        }
+        for (int i = 0; i < edge_count; i++) {
+            /* From the caller's own file, only the edges of this import. */
+            if (head < 0 &&
+                (!edges[i]->properties_json || !strstr(edges[i]->properties_json, needle))) {
+                continue;
+            }
+            const cbm_gbuf_node_t *to = cbm_gbuf_find_by_id(gbuf, edges[i]->target_id);
+            char index_buf[CBM_SZ_512];
+            const char *landing =
+                to ? reach_landing_file(gbuf, project_name, to, index_buf, sizeof(index_buf))
+                   : NULL;
+            if (!landing || !reach_add_file(files, &count, JS_TS_REACH_MAX, landing)) {
+                return true;
+            }
         }
     }
     return false;
@@ -2066,7 +2224,7 @@ bool cbm_python_import_binding_contradicts(const CBMImportArray *imports, const 
         const char *leaf = strrchr(full, '.');
         leaf = leaf ? leaf + SKIP_ONE : full;
         if (cbm_python_import_path_matches_qn(full, leaf, resolved_qn) ||
-            python_import_local_materialized(gbuf, project_name, rel_path, imp->local_name)) {
+            import_local_materialized(gbuf, project_name, rel_path, imp->local_name)) {
             return false; /* consistent with the target, or a project import */
         }
         bound = true;
@@ -2093,6 +2251,562 @@ bool cbm_python_external_base_contradicts(CBMLanguage lang, const CBMImportArray
     return lang == CBM_LANG_PYTHON &&
            cbm_python_import_binding_contradicts(imports, base_spelling, base_qn, gbuf,
                                                  project_name, rel_path);
+}
+
+/* `this.f()` / `super.f()` reaches a member of the class: its own, an
+ * inherited one, or the value a field holds. A name guess onto a function or
+ * variable that no class holds, in another file, has nothing binding it
+ * there: in a SaaS app `this.fetchImpl(url)` (a field set from an option) was
+ * matched onto a test file's `const fetchImpl`. Only `this.f` is judged --
+ * `this.a.f()` goes through the field's own type -- and the caller has
+ * already kept a target in the caller's own file. An inherited member is a
+ * Method (a property arrow too) or sits in a Class, so it stays. */
+static bool js_ts_this_call_excludes_target(const char *after_root, const cbm_gbuf_node_t *target,
+                                            const char *resolved_qn, const cbm_gbuf_t *gbuf) {
+    if (!after_root || after_root[0] != '.' || strchr(after_root + SKIP_ONE, '.') || !target ||
+        !target->label ||
+        (strcmp(target->label, "Function") != 0 && strcmp(target->label, "Variable") != 0)) {
+        return false;
+    }
+    const char *last = strrchr(resolved_qn, '.');
+    if (!last) {
+        return false;
+    }
+    char parent_qn[CBM_SZ_512];
+    size_t len = (size_t)(last - resolved_qn);
+    if (len >= sizeof(parent_qn)) {
+        return false;
+    }
+    memcpy(parent_qn, resolved_qn, len);
+    parent_qn[len] = '\0';
+    const cbm_gbuf_node_t *parent = gbuf ? cbm_gbuf_find_by_qn(gbuf, parent_qn) : NULL;
+    return !(parent && parent->label &&
+             (strcmp(parent->label, "Class") == 0 || strcmp(parent->label, "Interface") == 0));
+}
+
+/* JS/TS twin of the #2127 call gate, keyed on how an ES module binds names.
+ * In a module (a file with at least one import) a free identifier reaches
+ * another module's declaration ONLY through an import; otherwise it is a
+ * global (`describe`, `URL`, `console`), a local or parameter, or this
+ * module's own declaration. So when the callee's ROOT identifier (`console`
+ * in `console.log`, `NotFoundException` in `new NotFoundException()`) is
+ *   - bound only by imports that never materialized as an IMPORTS edge (a
+ *     package: `@nestjs/common`, `class-validator`), or
+ *   - bound by no import at all,
+ * a target in a DIFFERENT module of this project is excluded by the binding,
+ * whatever a short-name strategy matched by spelling. A materialized (project)
+ * import excludes only a target in a file it cannot reach over IMPORTS edges:
+ * a barrel or a path alias re-exports through imports, so whatever it can
+ * hand back is on that walk (js_ts_import_reaches_file). Not judged at all: an
+ * import whose specifier is in-tree without having
+ * materialized (#1355): a relative path the resolver missed, or a bare name a
+ * workspace sibling's manifest declares (`@fixture/lib` whose `main` points at
+ * an unbuilt dist/). A file with neither an import nor
+ * an export is a script whose free names are other scripts' globals: false.
+ * `this`/`super` roots are member calls on the class, judged only against a
+ * target no class holds (js_ts_this_call_excludes_target). Measured on a NestJS backend
+ * (2026-10-16): 618 of 4,020 production CALLS edges were such guesses. */
+bool cbm_js_ts_binding_excludes_target(CBMLanguage lang, const CBMImportArray *imports,
+                                       const char *callee_name, const char *resolved_qn,
+                                       const char *module_qn, const cbm_gbuf_t *gbuf,
+                                       const char *project_name, const char *rel_path,
+                                       const CBMHashTable *indexed_packages) {
+    if (lang != CBM_LANG_JAVASCRIPT && lang != CBM_LANG_TYPESCRIPT && lang != CBM_LANG_TSX &&
+        lang != CBM_LANG_ARKTS) {
+        return false;
+    }
+    /* A file with neither an import nor an export is a script: its free names
+     * may be other scripts' globals. One with only an export is a module. A
+     * dynamic `import()` is an expression, not a declaration: it does not
+     * make a script a module, so it does not count. */
+    int static_imports = 0;
+    for (int i = 0; imports && i < imports->count; i++) {
+        static_imports += !cbm_import_is_es_dynamic(&imports->items[i]);
+    }
+    if (!imports || (static_imports <= 0 && !imports->es_module_syntax) || !callee_name ||
+        !callee_name[0] || !resolved_qn || !resolved_qn[0] || !module_qn || !module_qn[0]) {
+        return false;
+    }
+    /* This module's own declaration? The declaring file is the fact; the QN
+     * spelling is not, and misleads both ways: an index.ts module keeps `index`
+     * (lib.seed.index) while its declarations drop it (lib.seed.run), and a
+     * sibling `pay.test.ts` (pay.test.x) spells a QN under `pay.ts`'s module
+     * (pay). The prefix decides only when the target has no node to ask. */
+    const cbm_gbuf_node_t *target = gbuf ? cbm_gbuf_find_by_qn(gbuf, resolved_qn) : NULL;
+    if (target && target->file_path && rel_path) {
+        if (strcmp(target->file_path, rel_path) == 0) {
+            return false;
+        }
+    } else {
+        size_t mod_len = strlen(module_qn);
+        if (strncmp(resolved_qn, module_qn, mod_len) == 0 &&
+            (resolved_qn[mod_len] == '\0' || resolved_qn[mod_len] == '.')) {
+            return false;
+        }
+    }
+    const char *root_end = strchr(callee_name, '.');
+    size_t root_len = root_end ? (size_t)(root_end - callee_name) : strlen(callee_name);
+    if (root_len == 0) {
+        return false;
+    }
+    if ((root_len == strlen("this") && strncmp(callee_name, "this", root_len) == 0) ||
+        (root_len == strlen("super") && strncmp(callee_name, "super", root_len) == 0)) {
+        return js_ts_this_call_excludes_target(callee_name + root_len, target, resolved_qn, gbuf);
+    }
+    for (int i = 0; i < imports->count; i++) {
+        const CBMImport *imp = &imports->items[i];
+        if (!imp->local_name || strlen(imp->local_name) != root_len ||
+            strncmp(imp->local_name, callee_name, root_len) != 0) {
+            continue;
+        }
+        if (import_local_materialized(gbuf, project_name, rel_path, imp->local_name)) {
+            /* A project import binds the name to whatever the file it landed
+             * on declares or re-exports, and a re-export is itself an import
+             * (`export { x } from "./m"`, or `import { x } from "m"; export
+             * { x }`). So the target must sit in a file reachable over IMPORTS
+             * edges from there. A package value re-exported by a project
+             * helper (`randomUUID` from "crypto"), or held by one (`export
+             * const stripe = new Stripe()`), reaches no project file, so a
+             * same-named fake in a test file is ruled out. */
+            if (!target || !target->file_path ||
+                js_ts_import_reaches_file(gbuf, project_name, rel_path, imp->local_name,
+                                          target->file_path)) {
+                return false;
+            }
+            continue;
+        }
+        if (cbm_import_specifier_in_tree(imp->module_path, indexed_packages)) {
+            return false; /* in-tree but unresolved (#1355): cannot rule the target out */
+        }
+    }
+    return true; /* a package import, a global, a local, or a project import that cannot reach it */
+}
+
+/* S14: a call whose shape cannot reach the kind of node it matched. Judged
+ * after the target node is found, only for name guesses and same_module
+ * matches (never lsp_* or import_map*), and OR-ed into drop_plain_call so a
+ * route or HTTP edge on the same call survives. Two shapes, measured on a
+ * NestJS backend (2026-10-17):
+ *   - a bare call `f()` onto a Method, which only a receiver reaches
+ *     (`describe()` in a test with no import, onto a service's `describe`);
+ *   - any call onto an enum member: `new URL()` onto `VideoSourceType.URL`.
+ * A member call matched by same_module is NOT judged here: onto a top-level
+ * object-literal function it is often right (`for (const f of FIELDS)
+ * f.from(row)`), and the wrong ones measured had a resolver cause, fixed there.
+ *
+ * A third shape: a bare call onto a function an object or list literal holds
+ * (`module.VAR.key`, `module.VAR.<entry>.key`, a class field's `Class.field.key`).
+ * Like a Method, only a receiver reaches it. Measured on a NestJS backend
+ * (2026-10-20): a method's own `const write = async (tx) => ...`, called as
+ * `write(tx)`, was matched by name onto a typed list's `write`; with that list's
+ * entries named apart, the guess would pick one entry of ten. Held is read off
+ * the graph: the nearest existing ancestor of the target's QN is a Variable or
+ * a Field in the target's own file, where a standalone function's is its Module.
+ * The file check matters because `src/index.ts`'s `const config` and module
+ * `src/config.ts` share a QN (index is dropped), and a literal and the functions
+ * it holds are always in one file. Not covered: a typed literal declared inside a
+ * function, and `export default {...} satisfies T`, have no Variable node, so a
+ * bare call can still be guessed onto their functions. JavaScript is left out:
+ * it keeps the edges it had before literal-held functions were judged here. */
+static bool ts_literal_held_function(const cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *target) {
+    enum { HELD_CLIMB_MAX = 10 };
+    char buf[CBM_SZ_512];
+    if (!target->file_path ||
+        snprintf(buf, sizeof(buf), "%s", target->qualified_name) >= (int)sizeof(buf)) {
+        return false;
+    }
+    for (int i = 0; i < HELD_CLIMB_MAX; i++) {
+        char *dot = strrchr(buf, '.');
+        if (!dot || dot == buf) {
+            return false;
+        }
+        *dot = '\0';
+        const cbm_gbuf_node_t *owner = cbm_gbuf_find_by_qn(gbuf, buf);
+        if (owner && i > 0 && owner->label && strcmp(owner->label, "Module") == 0) {
+            /* A folder's index.ts names its held functions under its MODULE QN
+             * (`dir.index.config.load`, cbm_ts_held_holder_qn), while its own
+             * declarations drop `index`. So a function at least two segments below an
+             * index module of its own file is held. */
+            size_t bl = strlen(buf);
+            return bl > strlen(".index") && strcmp(buf + bl - strlen(".index"), ".index") == 0 &&
+                   owner->file_path && strcmp(owner->file_path, target->file_path) == 0;
+        }
+        if (owner) {
+            return owner->label &&
+                   (strcmp(owner->label, "Variable") == 0 || strcmp(owner->label, "Field") == 0) &&
+                   owner->file_path && strcmp(owner->file_path, target->file_path) == 0;
+        }
+    }
+    return false;
+}
+
+bool cbm_js_ts_call_shape_excludes_target(CBMLanguage lang, const char *callee_name,
+                                          const char *strategy, const cbm_gbuf_node_t *target,
+                                          const cbm_gbuf_t *gbuf) {
+    if (lang != CBM_LANG_JAVASCRIPT && lang != CBM_LANG_TYPESCRIPT && lang != CBM_LANG_TSX &&
+        lang != CBM_LANG_ARKTS) {
+        return false;
+    }
+    if (!callee_name || !callee_name[0] || !strategy || !target || !target->qualified_name ||
+        !target->label || !gbuf) {
+        return false;
+    }
+    if (strcmp(strategy, "same_module") != 0 && !cbm_name_guess_strategy(strategy)) {
+        return false;
+    }
+    if (!strchr(callee_name, '.') && strcmp(target->label, "Method") == 0) {
+        return true;
+    }
+    if (lang != CBM_LANG_JAVASCRIPT && !strchr(callee_name, '.') &&
+        strcmp(target->label, "Function") == 0 && ts_literal_held_function(gbuf, target)) {
+        return true;
+    }
+    const char *qn = target->qualified_name;
+    const char *dot = strrchr(qn, '.');
+    char owner_qn[CBM_SZ_512];
+    if (strcmp(target->label, "Variable") != 0 || !dot || dot == qn ||
+        snprintf(owner_qn, sizeof(owner_qn), "%.*s", (int)(dot - qn), qn) >=
+            (int)sizeof(owner_qn)) {
+        return false;
+    }
+    const cbm_gbuf_node_t *owner = cbm_gbuf_find_by_qn(gbuf, owner_qn);
+    return owner && owner->label && strcmp(owner->label, "Enum") == 0;
+}
+
+/* S15: a member call whose ROOT is bound only by package imports (`chalk.dim(m)`
+ * under `import chalk from "chalk"`) reaches that package, so a same_module match
+ * onto this file's own `dim` (an object-literal `log.dim`) is excluded. The binding
+ * gate above cannot say this: it judges name guesses only, and keeps this module's
+ * own declarations by design, because a FREE root may be one. A project import is
+ * never judged (a barrel can re-export anything). Accepted miss: a local that
+ * shadows the import's name with an object whose functions the extractor names
+ * `module.<key>`. Measured on a NestJS backend (2026-10-18): `printTable -> dim`. */
+bool cbm_js_ts_package_root_excludes_same_module(CBMLanguage lang, const CBMImportArray *imports,
+                                                 const char *callee_name, const char *strategy,
+                                                 const cbm_gbuf_t *gbuf, const char *project_name,
+                                                 const char *rel_path) {
+    if (lang != CBM_LANG_JAVASCRIPT && lang != CBM_LANG_TYPESCRIPT && lang != CBM_LANG_TSX &&
+        lang != CBM_LANG_ARKTS) {
+        return false;
+    }
+    if (!imports || imports->count <= 0 || !callee_name || !strategy ||
+        strcmp(strategy, "same_module") != 0) {
+        return false;
+    }
+    const char *root_end = strchr(callee_name, '.');
+    if (!root_end || root_end == callee_name) {
+        return false;
+    }
+    size_t root_len = (size_t)(root_end - callee_name);
+    bool bound = false;
+    for (int i = 0; i < imports->count; i++) {
+        const CBMImport *imp = &imports->items[i];
+        if (!imp->local_name || strlen(imp->local_name) != root_len ||
+            strncmp(imp->local_name, callee_name, root_len) != 0) {
+            continue;
+        }
+        if (import_local_materialized(gbuf, project_name, rel_path, imp->local_name)) {
+            return false;
+        }
+        bound = true;
+    }
+    return bound;
+}
+
+/* S16: a BARE call whose name this file imports. An ES module cannot declare a
+ * name it also imports, so a same_module match onto this file's own `lookup` is a
+ * literal's property or a function nested elsewhere, never the binding:
+ * `lookup(host)` under `import { lookup } from "node:dns/promises"`, matched onto
+ * an undici `connect: { lookup: ... }` option. The TS resolver keeps the same rule
+ * for its own local lookup; this covers the registry fallback the call reaches
+ * after it. A re-export binds no local name, and a dynamic `import()` record's
+ * synthetic local is never an identifier. */
+bool cbm_js_ts_import_bound_excludes_same_module(CBMLanguage lang, const CBMImportArray *imports,
+                                                 const char *callee_name, const char *strategy) {
+    if (lang != CBM_LANG_JAVASCRIPT && lang != CBM_LANG_TYPESCRIPT && lang != CBM_LANG_TSX &&
+        lang != CBM_LANG_ARKTS) {
+        return false;
+    }
+    if (!imports || imports->count <= 0 || !callee_name || !callee_name[0] || !strategy ||
+        strcmp(strategy, "same_module") != 0 || strchr(callee_name, '.')) {
+        return false;
+    }
+    for (int i = 0; i < imports->count; i++) {
+        const CBMImport *imp = &imports->items[i];
+        if (imp->local_name && !imp->reexport && strcmp(imp->local_name, callee_name) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* S17: a member call on a NAMED import, matched by suffix. The import map's
+ * suffix fallback takes the first QN under `<module>.` ending `.<method>`, and a
+ * folder's index module is a QN prefix of every file in the folder, so
+ * `paymentProvider.refund()` under `import { paymentProvider } from "./provider"`
+ * lands on whichever `provider/nmi.ts` class happens to own a `refund`. The
+ * import names the binding, so the match must run THROUGH it: the QN has to end
+ * `.<member><rest of the callee>` (`.paymentProvider.refund`). A barrel class
+ * keeps its link (`import { Foo }; Foo.create()` -> `dir.foo.Foo.create`). So does
+ * a binding defined in the target's own file (`export const userCache = new
+ * UserCache()` beside `UserCache.getUserName`): there the scan stayed inside the
+ * imported file, which is not the sibling-file guess this exists to stop. Default
+ * imports carry no member and are not judged here.
+ *
+ * A NAMESPACE import's `ns.name()` (one member) is answered by the exact
+ * re-export walk before this gate runs (cbm_js_ts_namespace_suffix_pending):
+ * a suffix match still standing here is one the walk could not confirm -- two
+ * `export *` definers, a name the barrel does not export, a class method of the
+ * same name -- so it is refused. The folder-sibling test this replaced counted
+ * private and un-re-exported siblings, and missed sub-folder chains. */
+static bool js_ts_binding_in_target_file(const cbm_gbuf_t *gbuf, const char *target_qn,
+                                         const char *member) {
+    const cbm_gbuf_node_t *target = gbuf ? cbm_gbuf_find_by_qn(gbuf, target_qn) : NULL;
+    if (!target || !target->file_path) {
+        return false;
+    }
+    char buf[CBM_SZ_512];
+    size_t qlen = strlen(target_qn);
+    for (size_t cut = qlen; cut > 0; cut--) {
+        if (target_qn[cut - 1] != '.') {
+            continue;
+        }
+        int n = snprintf(buf, sizeof(buf), "%.*s.%s", (int)(cut - 1), target_qn, member);
+        if (n <= 0 || (size_t)n >= sizeof(buf)) {
+            continue;
+        }
+        const cbm_gbuf_node_t *bind = cbm_gbuf_find_by_qn(gbuf, buf);
+        if (bind && bind->file_path && strcmp(bind->file_path, target->file_path) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* The length of `qn`'s module part when `n` is a top-level definition of its own
+ * file (its parent QN is the Module node of the file it lives in), else 0. */
+static size_t js_ts_top_level_module_len(const cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *n) {
+    const char *last = n && n->qualified_name ? strrchr(n->qualified_name, '.') : NULL;
+    if (!last || !n->file_path || last == n->qualified_name) {
+        return 0;
+    }
+    char parent[CBM_SZ_512];
+    int len = snprintf(parent, sizeof(parent), "%.*s", (int)(last - n->qualified_name),
+                       n->qualified_name);
+    if (len <= 0 || (size_t)len >= sizeof(parent)) {
+        return 0;
+    }
+    const cbm_gbuf_node_t *mod = cbm_gbuf_find_by_qn(gbuf, parent);
+    bool own = mod && mod->label && strcmp(mod->label, "Module") == 0 && mod->file_path &&
+               strcmp(mod->file_path, n->file_path) == 0;
+    return own ? (size_t)len : 0;
+}
+
+/* The suffix match is a top-level definition of a file whose folder holds another
+ * file defining the same name at top level: `h.format()` on `const h =
+ * require("./helpers")` where `helpers/a.js` and `helpers/b.js` both define
+ * `format` is ambiguous, and the scan took whichever came first. Kept for CommonJS
+ * bindings, which the exact re-export walk does not serve (an ES namespace import is
+ * judged by that walk instead, cbm_js_ts_namespace_suffix_pending). */
+static bool js_ts_namespace_suffix_ambiguous(const cbm_gbuf_t *gbuf, const char *target_qn) {
+    const cbm_gbuf_node_t *target = gbuf ? cbm_gbuf_find_by_qn(gbuf, target_qn) : NULL;
+    size_t mod_len = js_ts_top_level_module_len(gbuf, target);
+    const char *folder_end = NULL;
+    for (size_t i = mod_len; i > 0; i--) {
+        if (target_qn[i - 1] == '.') {
+            folder_end = target_qn + i - 1;
+            break;
+        }
+    }
+    if (!folder_end || !target->name) {
+        return false;
+    }
+    size_t folder_len = (size_t)(folder_end - target_qn);
+    const cbm_gbuf_node_t **hits = NULL;
+    int hit_count = 0;
+    if (cbm_gbuf_find_by_name(gbuf, target->name, &hits, &hit_count) != 0) {
+        return false;
+    }
+    for (int i = 0; i < hit_count; i++) {
+        const cbm_gbuf_node_t *h = hits[i];
+        if (h == target || !h->qualified_name ||
+            strncmp(h->qualified_name, target_qn, folder_len + 1) != 0) {
+            continue;
+        }
+        size_t h_mod = js_ts_top_level_module_len(gbuf, h);
+        /* a sibling: its module is `<folder>.<one segment>` */
+        if (h_mod > folder_len + 1 &&
+            !memchr(h->qualified_name + folder_len + 1, '.', h_mod - folder_len - 1)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* The namespace import binding `callee_name`'s head, when the call is `ns.name`
+ * with exactly one member; NULL otherwise. */
+static const CBMImport *js_ts_namespace_head(const CBMImportArray *imports,
+                                             const char *callee_name) {
+    const char *dot = callee_name ? strchr(callee_name, '.') : NULL;
+    if (!imports || !dot || dot == callee_name || !dot[1] || strchr(dot + 1, '.')) {
+        return NULL;
+    }
+    size_t root_len = (size_t)(dot - callee_name);
+    for (int i = 0; i < imports->count; i++) {
+        const CBMImport *imp = &imports->items[i];
+        if (imp->is_namespace && !imp->reexport && imp->local_name &&
+            strlen(imp->local_name) == root_len &&
+            strncmp(imp->local_name, callee_name, root_len) == 0) {
+            return imp;
+        }
+    }
+    return NULL;
+}
+
+bool cbm_js_ts_namespace_suffix_pending(CBMLanguage lang, const CBMImportArray *imports,
+                                        const char *callee_name, const char *strategy) {
+    /* the languages the exact walk serves (cbm_pipeline_ts_module_path_target) */
+    if (lang != CBM_LANG_JAVASCRIPT && lang != CBM_LANG_TYPESCRIPT && lang != CBM_LANG_TSX) {
+        return false;
+    }
+    return strategy && strcmp(strategy, "import_map_suffix") == 0 &&
+           js_ts_namespace_head(imports, callee_name) != NULL;
+}
+
+bool cbm_js_ts_named_import_suffix_mismatch(CBMLanguage lang, const CBMImportArray *imports,
+                                            const char *callee_name, const char *strategy,
+                                            const char *target_qn, const cbm_gbuf_t *gbuf) {
+    if (lang != CBM_LANG_JAVASCRIPT && lang != CBM_LANG_TYPESCRIPT && lang != CBM_LANG_TSX &&
+        lang != CBM_LANG_ARKTS) {
+        return false;
+    }
+    if (!imports || imports->count <= 0 || !callee_name || !target_qn || !strategy ||
+        strcmp(strategy, "import_map_suffix") != 0) {
+        return false;
+    }
+    const char *dot = strchr(callee_name, '.');
+    if (!dot || dot == callee_name || !dot[1]) {
+        return false;
+    }
+    size_t root_len = (size_t)(dot - callee_name);
+    for (int i = 0; i < imports->count; i++) {
+        const CBMImport *imp = &imports->items[i];
+        if (imp->is_namespace && !imp->reexport && imp->local_name &&
+            strlen(imp->local_name) == root_len &&
+            strncmp(imp->local_name, callee_name, root_len) == 0) {
+            /* the exact walk ran first and did not confirm it; ArkTS has no walk,
+             * so its suffix match stands */
+            return lang != CBM_LANG_ARKTS && !strchr(dot + 1, '.');
+        }
+        /* A whole-module CommonJS binding (`const h = require("./helpers")`): no
+         * member, not default, not a namespace import, and a record that binds a
+         * runtime name (not the path record `export * from './x'` leaves). Its
+         * `h.name()` suffix match is refused when the folder holds another top-level
+         * `name` (js_ts_namespace_suffix_ambiguous). A side-effect `import "./x"`
+         * record has the same shape, so a match that is not ambiguous decides
+         * nothing: the later records (a named import of the same name) are still
+         * judged. */
+        if (cbm_import_binds_runtime_name(imp) && !imp->is_namespace && !imp->is_default &&
+            (!imp->member || !imp->member[0]) && imp->local_name &&
+            strlen(imp->local_name) == root_len &&
+            strncmp(imp->local_name, callee_name, root_len) == 0) {
+            if (!strchr(dot + 1, '.') && js_ts_namespace_suffix_ambiguous(gbuf, target_qn)) {
+                return true;
+            }
+            continue;
+        }
+        if (!imp->local_name || imp->reexport || !imp->member || !imp->member[0] ||
+            strcmp(imp->member, "default") == 0 || strcmp(imp->member, "*") == 0 ||
+            strlen(imp->local_name) != root_len ||
+            strncmp(imp->local_name, callee_name, root_len) != 0) {
+            continue;
+        }
+        char want[CBM_SZ_512];
+        int n = snprintf(want, sizeof(want), ".%s%s", imp->member, dot);
+        if (n <= 0 || (size_t)n >= sizeof(want)) {
+            return false; /* too long to judge: keep the match */
+        }
+        size_t qlen = strlen(target_qn);
+        size_t wlen = (size_t)n;
+        if (qlen >= wlen && strcmp(target_qn + qlen - wlen, want) == 0) {
+            return false;
+        }
+        return !js_ts_binding_in_target_file(gbuf, target_qn, imp->member);
+    }
+    return false;
+}
+
+/* True when module `mod` exports `name` as a Variable with an opaque value, under that name
+ * or through `export { x as name }`, `export default x` or a barrel. */
+static bool js_ts_export_is_opaque(const cbm_gbuf_t *gbuf, const char *project, const char *mod,
+                                   const char *name) {
+    char qn[CBM_SZ_1K];
+    int n = snprintf(qn, sizeof(qn), "%s.%s", mod, name);
+    const cbm_gbuf_node_t *var =
+        n > 0 && (size_t)n < sizeof(qn) ? cbm_gbuf_find_by_qn(gbuf, qn) : NULL;
+    if (!var) {
+        const cbm_gbuf_node_t *module = cbm_gbuf_find_by_qn(gbuf, mod);
+        char found[CBM_SZ_256];
+        const cbm_gbuf_node_t *definer =
+            module
+                ? cbm_pipeline_ts_reexport_target(gbuf, project, module, name, found, sizeof(found))
+                : NULL;
+        if (!definer || !definer->qualified_name || strcmp(found, "*") == 0) {
+            return false;
+        }
+        n = snprintf(qn, sizeof(qn), "%s.%s", definer->qualified_name, found);
+        var = n > 0 && (size_t)n < sizeof(qn) ? cbm_gbuf_find_by_qn(gbuf, qn) : NULL;
+    }
+    return var && var->label && strcmp(var->label, "Variable") == 0 && var->properties_json &&
+           strstr(var->properties_json, "\"ts_opaque\":\"1\"");
+}
+
+bool cbm_js_ts_opaque_value_import_mismatch(CBMLanguage lang, const CBMImportArray *imports,
+                                            const char *callee_name, const char *strategy,
+                                            const char *target_qn, const cbm_gbuf_t *gbuf,
+                                            const char *project) {
+    if (lang != CBM_LANG_JAVASCRIPT && lang != CBM_LANG_TYPESCRIPT && lang != CBM_LANG_TSX) {
+        return false;
+    }
+    if (!imports || imports->count <= 0 || !callee_name || !target_qn || !strategy || !gbuf) {
+        return false;
+    }
+    /* `import_map_suffix` is not judged: `make(): any { return new X(); }` and a library
+     * value look alike here, and the first is a correct link. */
+    if (strcmp(strategy, "import_map") != 0 && strcmp(strategy, "import_map_reexport") != 0) {
+        return false;
+    }
+    const char *dot = strchr(callee_name, '.');
+    if (!dot || dot == callee_name || !dot[1]) {
+        return false;
+    }
+    /* The target is `M.<suffix>`: M is the module the import resolved to. */
+    const char *suffix = dot + 1;
+    size_t sl = strlen(suffix);
+    size_t tl = strlen(target_qn);
+    if (tl <= sl + 1 || target_qn[tl - sl - 1] != '.' || strcmp(target_qn + tl - sl, suffix) != 0) {
+        return false;
+    }
+    int ml = (int)(tl - sl - 1);
+    size_t root_len = (size_t)(dot - callee_name);
+    for (int i = 0; i < imports->count; i++) {
+        const CBMImport *imp = &imports->items[i];
+        bool dflt = imp->is_default || (imp->member && strcmp(imp->member, "default") == 0);
+        if (!cbm_import_binds_runtime_name(imp) || imp->is_namespace || !imp->local_name ||
+            (!dflt && (!imp->member || !imp->member[0] || strcmp(imp->member, "*") == 0)) ||
+            strlen(imp->local_name) != root_len ||
+            strncmp(imp->local_name, callee_name, root_len) != 0) {
+            continue;
+        }
+        char mod[CBM_SZ_1K];
+        if ((size_t)ml >= sizeof(mod)) {
+            return false;
+        }
+        memcpy(mod, target_qn, (size_t)ml);
+        mod[ml] = '\0';
+        return js_ts_export_is_opaque(gbuf, project, mod, dflt ? "default" : imp->member);
+    }
+    return false;
 }
 
 /* #2127: whether a Python import's module lives in this project. Relative
@@ -2167,6 +2881,34 @@ static bool python_external_hit_rejected(const CBMImport *imp, const char *name,
  * `import com.example.Foo`, Rust `use crate::ops::helper`) keep it. */
 bool cbm_import_symbol_fallback_allowed(CBMLanguage lang) {
     return lang != CBM_LANG_GO;
+}
+
+/* A JS/TS import names a package in node_modules when its specifier is bare
+ * (not relative), no manifest of the tree claims it (a workspace sibling),
+ * and no tsconfig `paths` entry covers it. Node and TypeScript never resolve
+ * such a specifier to a project symbol, so when Strategy 1's exact module path
+ * misses, the correct result is NO edge. The name-guess strategies instead
+ * bound a path segment to whatever project symbol shared its name: `from
+ * "stripe"` onto a test's local `stripe()`, `from "next/headers"` onto the
+ * `headers` a vi.mock factory returns, `from "next/link"` onto a closure named
+ * `next`. Those IMPORTS edges then fed import_map and the TS LSP, so every
+ * call and JSX use of the import became a confident CALLS edge into it. A
+ * baseUrl match is not evidence: it covers any sub-path-ish bare name. */
+static bool js_ts_import_names_package(const cbm_pipeline_ctx_t *ctx, const char *source_rel,
+                                       CBMLanguage src_lang, const char *module_path) {
+    if (src_lang != CBM_LANG_JAVASCRIPT && src_lang != CBM_LANG_TYPESCRIPT &&
+        src_lang != CBM_LANG_TSX && src_lang != CBM_LANG_ARKTS) {
+        return false;
+    }
+    if (!module_path || !module_path[0] ||
+        cbm_import_specifier_in_tree(module_path, cbm_pipeline_get_pkgmap())) {
+        return false;
+    }
+    const cbm_path_alias_map_t *amap =
+        ctx->path_aliases && source_rel
+            ? cbm_path_alias_find_for_file(ctx->path_aliases, source_rel)
+            : NULL;
+    return !cbm_path_alias_matches_entry(amap, module_path);
 }
 
 /* A Python def or class declared inside a function body -- a closure, a
@@ -3622,6 +4364,12 @@ static const cbm_gbuf_node_t *resolve_import_strategies(
         return prefer_import_member(ctx, imp, target, php_only);
     }
 
+    /* Every strategy below guesses from names or path prefixes; none may bind
+     * a JS/TS package import to project code. */
+    if (js_ts_import_names_package(ctx, source_rel, src_lang, imp->module_path)) {
+        return NULL;
+    }
+
     /* Rust: a `use` path names an item of one crate, never a same-named
      * definition of another crate (see rust_use_scope). */
     if (src_lang == CBM_LANG_RUST && !php_only) {
@@ -4792,6 +5540,36 @@ void cbm_pipeline_namespace_map_free(CBMHashTable *map) {
     }
     cbm_ht_foreach(map, ns_map_free_entry, NULL);
     cbm_ht_free(map);
+}
+
+bool cbm_ts_literal_base_unbound(const cbm_registry_t *reg, CBMLanguage lang, const char *def_label,
+                                 const char *base, const char *module_qn, const char **imp_keys,
+                                 const char **imp_vals, int imp_count,
+                                 const CBMImportArray *imports, const cbm_gbuf_t *gbuf,
+                                 const char *project_name, const char *rel_path) {
+    if ((lang != CBM_LANG_TYPESCRIPT && lang != CBM_LANG_TSX) || !def_label ||
+        strcmp(def_label, "Function") != 0 || !reg || !base || !imports) {
+        return false;
+    }
+    cbm_resolution_t res =
+        cbm_registry_resolve_lang(reg, base, module_qn, imp_keys, imp_vals, imp_count, lang);
+    if (!res.qualified_name || !res.strategy || strcmp(res.strategy, "import_map") == 0 ||
+        strcmp(res.strategy, "import_map_suffix") == 0 ||
+        strcmp(res.strategy, "same_module") == 0) {
+        return false;
+    }
+    bool package_bound = false;
+    for (int i = 0; i < imports->count; i++) {
+        const CBMImport *imp = &imports->items[i];
+        if (!imp->local_name || strcmp(imp->local_name, base) != 0) {
+            continue;
+        }
+        if (import_local_materialized(gbuf, project_name, rel_path, base)) {
+            return false; /* a project import the import map missed */
+        }
+        package_bound = true;
+    }
+    return package_bound;
 }
 
 /* ── Scala top-level index ───────────────────────────────────────── */

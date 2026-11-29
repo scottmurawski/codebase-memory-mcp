@@ -1566,6 +1566,11 @@ typedef struct {
      * the arenas live exactly as long as cr.arena itself. */
     CBMArena *rehydrate_arenas;
     int rehydrate_arena_count;
+    /* The inbound edges snapshotted before the purge (borrowed). Their
+     * IMPORTS rows go back into the buffer before calls resolve; see
+     * closure_restore_saved_imports. */
+    const cbm_delta_saved_edge_t *snapshot;
+    int snapshot_count;
     /* The shared layer's scope reads every discovered file: the re-parsed
      * ones fresh, the others from their stored facts (borrowed). */
     const cbm_file_info_t *all_files;
@@ -1573,6 +1578,37 @@ typedef struct {
     const cbm_lsp_surface_row_t *stored_rows;
     int stored_count;
 } closure_resolve_t;
+
+/* The purge drops every edge INTO a re-read file, including the IMPORTS edges
+ * of unchanged files that import from it (a plain `import { X } from './x';
+ * export { X }` file, a `require` intermediate). The patch puts them back by
+ * QN, but only after calls are resolved, and the JS/TS import walk
+ * (js_ts_import_reaches_file) runs during resolution: it would see such a file
+ * import nothing and drop a call through it. So restore them here once the
+ * re-read files' nodes exist. The saved rows are current because the snapshot
+ * keeps only edges whose SOURCE is outside the purge set
+ * (cbm_delta_snapshot_inbound): an unchanged file, whose import lines did not
+ * change. (A re-read file's own imports can change on this route -- an
+ * `import()` edit is a body edit -- and are re-extracted, not restored.) A
+ * target deleted since is skipped by QN, and the patch's own re-link is
+ * INSERT OR IGNORE. Returns the edges restored. */
+static int closure_restore_saved_imports(cbm_gbuf_t *gbuf, const closure_resolve_t *closure) {
+    int restored = 0;
+    for (int i = 0; closure && i < closure->snapshot_count; i++) {
+        const cbm_delta_saved_edge_t *e = &closure->snapshot[i];
+        if (!e->type || strcmp(e->type, "IMPORTS") != 0 || !e->source_qn || !e->target_qn) {
+            continue;
+        }
+        const cbm_gbuf_node_t *src = cbm_gbuf_find_by_qn(gbuf, e->source_qn);
+        const cbm_gbuf_node_t *tgt = cbm_gbuf_find_by_qn(gbuf, e->target_qn);
+        if (src && tgt &&
+            cbm_gbuf_insert_edge(gbuf, src->id, tgt->id, "IMPORTS", e->props ? e->props : "{}") >
+                0) {
+            restored++;
+        }
+    }
+    return restored;
+}
 
 typedef struct {
     cbm_file_info_t *files; /* heap array; entries borrow strings from the
@@ -2020,6 +2056,10 @@ static int run_extract_resolve(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed
         }
         cbm_log_info("pass.timing", "pass", "incr_registry", "elapsed_ms",
                      itoa_buf((int)elapsed_ms(t)));
+        if (rc == 0 && closure) {
+            cbm_log_info("delta.restore_imports", "restored",
+                         itoa_buf(closure_restore_saved_imports(ctx->gbuf, closure)));
+        }
         if (rc != 0) {
             free_incremental_result_cache(cache, ci);
             return rc;
@@ -2276,8 +2316,10 @@ static int run_extract_resolve(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed
  *
  * score_importance: false on the closure-delta route, whose ctx->gbuf is a
  * PROXY buffer — cbm_delta_preseed fills it with id/label/name/qn/file_path
- * and no project-wide edges, so an in-memory score there would read a
- * near-zero in-degree and cbm_delta_patch would persist it. That route scores
+ * and, of all the project's edges, only the IMPORTS edges among unchanged
+ * JS/TS files (delta_preseed_js_imports), so an in-memory score there would
+ * read a near-zero in-degree and cbm_delta_patch would persist it. A pass that
+ * counts or derives from IMPORTS edges here sees those too. That route scores
  * in SQL instead, after the patch; see cbm_pipeline_importance_recompute_store. */
 static int run_postpasses(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed_files, int ci,
                           const char *project, bool score_importance) {
@@ -2649,6 +2691,82 @@ static const char *closure_add_variant_partners(cbm_store_t *store, const char *
             pending[n++] = fi->rel_path;
         }
         cbm_store_free_dependent_files(partners, pc);
+    }
+    cbm_free(CBM_MEM_CLASS_OTHER, pending);
+    return decline;
+}
+
+typedef struct {
+    const char **paths;
+    int n;
+} closure_keys_t;
+
+static void closure_key_visitor(const char *key, void *value, void *userdata) {
+    (void)value;
+    closure_keys_t *k = (closure_keys_t *)userdata;
+    k->paths[k->n++] = key;
+}
+
+/* Re-exporters of the closure. A barrel (`export { X } from './x'`) that is
+ * left alone keeps only the IMPORTS edges the store still holds, and the
+ * purge drops every edge into a closure file -- so a closure file that
+ * imports X through the barrel would find the barrel's hop to x.ts missing
+ * whenever x.ts is re-parsed too (page and button edited together). Each
+ * barrel re-exporting from a closure file joins the closure, to a fixpoint:
+ * a barrel of barrels loses its hop the same way once the inner one is
+ * re-parsed. Re-parsing an unchanged barrel rewrites what a full index
+ * writes. `paths`/`n_changed`/`path_count` as for the variant partners: a
+ * deleted re-exporter is in the delta already, any other outside the
+ * discovery declines. Returns the decline reason, or NULL. */
+static const char *closure_add_reexporters(cbm_store_t *store, const char *project,
+                                           CBMHashTable *closure_set, CBMHashTable *files_by_path,
+                                           char **paths, int path_count, int n_changed,
+                                           int *added) {
+    int cap = (int)cbm_ht_count(closure_set) + CBM_SZ_64;
+    const char **pending = cbm_alloc(CBM_MEM_CLASS_OTHER, (size_t)cap * sizeof(char *));
+    if (!pending) {
+        return "alloc";
+    }
+    closure_keys_t keys = {.paths = pending, .n = 0};
+    cbm_ht_foreach(closure_set, closure_key_visitor, &keys);
+    int n = keys.n;
+    const char *decline = NULL;
+    for (int round = 0; n > 0 && !decline; round++) {
+        char **found = NULL;
+        int fc = 0;
+        if (round == CLOSURE_VARIANT_ROUNDS_MAX) {
+            decline = "reexporter_rounds";
+        } else if (cbm_store_get_reexporter_files(store, project, pending, n, &found, &fc) !=
+                   CBM_STORE_OK) {
+            decline = "reexporter_query_failed";
+        }
+        n = 0;
+        for (int i = 0; i < fc && !decline; i++) {
+            const cbm_file_info_t *fi = cbm_ht_get(files_by_path, found[i]);
+            if (!fi) {
+                if (!closure_path_listed(paths + n_changed, path_count - n_changed, found[i])) {
+                    decline = "reexporter_not_discovered";
+                }
+                continue;
+            }
+            if (cbm_ht_get(closure_set, fi->rel_path)) {
+                continue;
+            }
+            cbm_ht_set(closure_set, fi->rel_path, (void *)fi->rel_path);
+            (*added)++;
+            if (n == cap) {
+                cap *= PAIR_LEN;
+                const char **grown =
+                    cbm_realloc(CBM_MEM_CLASS_OTHER, pending, (size_t)cap * sizeof(char *));
+                if (!grown) {
+                    decline = "alloc";
+                    break;
+                }
+                pending = grown;
+            }
+            pending[n++] = fi->rel_path;
+        }
+        cbm_store_free_dependent_files(found, fc);
     }
     cbm_free(CBM_MEM_CLASS_OTHER, pending);
     return decline;
@@ -3810,6 +3928,12 @@ static int closure_try_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *p
         cbm_ht_foreach(row_deps, row_dep_visitor, &walk);
         n_row_dependents = walk.added;
     }
+    int n_reexporters = 0;
+    decline = closure_add_reexporters(store, project, closure_set, files_by_path, changed_paths,
+                                      n_changed + n_deleted, n_changed, &n_reexporters);
+    if (decline) {
+        goto done;
+    }
     /* closure_count == 0 is legitimate: a deleted-only delta with no
      * dependents has nothing to re-parse, but the purge itself still needs
      * the executor. */
@@ -3843,6 +3967,7 @@ static int closure_try_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *p
     cbm_log_info("incremental.closure_plan_done", "closure", itoa_buf(plan->count),
                  "doc_link_dependents", itoa_buf(n_row_dependents), "elapsed_ms",
                  itoa_buf((int)elapsed_ms(t)));
+    cbm_log_info("incremental.closure_reexporters", "added", itoa_buf(n_reexporters));
 #if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API
     incr_test_note_plan(plan->count, n_surface_changed, dependent_count, NULL);
 #endif
@@ -4287,6 +4412,8 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
     }
 
     cbm_clock_gettime(CLOCK_MONOTONIC, &t);
+    cr.snapshot = snapshot;
+    cr.snapshot_count = snapshot_count;
     int phase_rc = run_extract_resolve(&ctx, changed_files, ci, &cr);
     if (phase_rc == 0) {
         phase_rc = cbm_pipeline_pass_k8s(&ctx, changed_files, ci);
@@ -4356,6 +4483,13 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
         goto out;
     }
     cbm_log_info("delta.patch_done", "elapsed_ms", itoa_buf((int)elapsed_ms(t)));
+    /* TS implementation dispatch reads links and member calls the repaired files
+     * do not hold; only the patched graph has them all (pipeline_delta.c). Before
+     * importance, whose in-degree counts these edges. */
+    if (cbm_delta_ts_impl_dispatch(staging, project) != 0) {
+        cbm_log_error("delta.err", "phase", "ts_impl_dispatch");
+        goto out;
+    }
     /* The proxy buffer holds no edges, so only the patched staging graph can
      * tell a Process node no SPAWNS reaches any more (its last spawner was
      * purged), an Image nothing builds on, builds or runs, or a file-less

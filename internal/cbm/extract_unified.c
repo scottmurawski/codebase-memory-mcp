@@ -1131,6 +1131,39 @@ static bool csharp_is_extension_member(const CBMExtractCtx *ctx, TSNode node,
 }
 
 // Compute function QN for scope tracking (mirrors cbm_enclosing_func_qn logic).
+/* A JS/TS class field's own function value: `onEvent = () => ...`. */
+static bool node_kind_is_field_value(TSNode node) {
+    TSNode parent = ts_node_parent(node);
+    if (ts_node_is_null(parent)) {
+        return false;
+    }
+    const char *pk = ts_node_type(parent);
+    if (strcmp(pk, "public_field_definition") != 0 && strcmp(pk, "field_definition") != 0) {
+        return false;
+    }
+    TSNode value = ts_node_child_by_field_name(parent, "value", 5);
+    return !ts_node_is_null(value) && ts_node_eq(value, node);
+}
+
+/* JS/TS: is the nearest container around this node a class body? A TS `namespace`
+ * (internal_module) is also a class-kind scope, so enclosing_class_qn alone cannot
+ * tell `Ns.fn` from a helper inside a class: a function declared in a namespace is
+ * its own node `Ns.fn` and must keep that name. The first class_body or namespace
+ * walking outward decides, so a helper in a method of a class inside a namespace is
+ * still the class's. */
+static bool js_ts_nearest_container_is_class(TSNode node) {
+    for (TSNode cur = ts_node_parent(node); !ts_node_is_null(cur); cur = ts_node_parent(cur)) {
+        const char *k = ts_node_type(cur);
+        if (strcmp(k, "class_body") == 0) {
+            return true;
+        }
+        if (strcmp(k, "internal_module") == 0 || strcmp(k, "module") == 0) {
+            return false;
+        }
+    }
+    return false;
+}
+
 static const char *compute_func_qn(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec,
                                    WalkState *state) {
     /* Raw configured definitions already own the canonical QN, including
@@ -1305,8 +1338,39 @@ static const char *compute_func_qn(CBMExtractCtx *ctx, TSNode node, const CBMLan
      * SCSS mixin, SQL create_function, Julia short-form, etc., so
      * push_boundary_scopes never pushed a SCOPE_FUNC and the calls inside were
      * mis-attributed to the enclosing Module (QUALITY_ANALYSIS gap #3). */
+
+    /* JS/TS: a member of a field's object literal (`key = { search: (q) => ... }`) is
+     * its own Method `Class.key.search` (extract_defs.c mints it through the same
+     * helper), so it is the caller of what it calls. Checked before the name
+     * resolver, which has no name for an anonymous `search: function (q) {...}`. */
+    TSNode field_name;
+    TSNode key_name;
+    if (state->enclosing_class_qn &&
+        (ctx->language == CBM_LANG_JAVASCRIPT || ctx->language == CBM_LANG_TYPESCRIPT ||
+         ctx->language == CBM_LANG_TSX) &&
+        cbm_ts_field_object_member(node, &field_name, &key_name)) {
+        char *fld = cbm_node_text(ctx->arena, field_name, ctx->source);
+        char *key = cbm_node_text(ctx->arena, key_name, ctx->source);
+        if (fld && fld[0] && key && key[0]) {
+            return cbm_arena_sprintf(ctx->arena, "%s.%s.%s", state->enclosing_class_qn, fld, key);
+        }
+    }
+
     TSNode name_node = cbm_resolve_func_name(node, ctx->language);
+    /* A `forwardRef`/`memo` component arrow (extract_defs.c extract_func_def). */
+    if (ts_node_is_null(name_node) &&
+        (ctx->language == CBM_LANG_JAVASCRIPT || ctx->language == CBM_LANG_TYPESCRIPT ||
+         ctx->language == CBM_LANG_TSX)) {
+        name_node = cbm_js_wrapped_component_name(node, ctx->source);
+    }
     if (ts_node_is_null(name_node)) {
+        return NULL;
+    }
+    /* No node for a shadowed pair arrow (extract_defs.c extract_func_def): its calls
+     * belong to the enclosing caller. */
+    if ((ctx->language == CBM_LANG_JAVASCRIPT || ctx->language == CBM_LANG_TYPESCRIPT ||
+         ctx->language == CBM_LANG_TSX) &&
+        cbm_js_pair_name_is_shadowed(ctx->arena, node, ctx->source, ctx->language)) {
         return NULL;
     }
 
@@ -1401,10 +1465,53 @@ static const char *compute_func_qn(CBMExtractCtx *ctx, TSNode node, const CBMLan
         }
     }
 
+    /* JS/TS: inside a class only a method and a field's own function value
+     * (`onEvent = () => ...`) get a node, `Class.name`. A helper declared inside one
+     * of them (`const write = async (tx) => ...` in a method) or any other function
+     * in a field initializer (`labels = rows.map((r) => ...)`) gets none, so naming it
+     * `Class.name` attributed its calls to a QN no node carries and the edge fell back
+     * to the File (measured 2026-10-18: 10 such edges on a NestJS backend, plus 3
+     * lost). The helper keeps the method or field that encloses it; a function in a
+     * field initializer outside every function is credited to the class. The TS
+     * resolver walks both the same way. Only a method of the class body itself is
+     * `Class.name`: an object literal's shorthand method (`{ get(t, p) {...} }` in a
+     * method) is a helper too, or it would credit its calls to a real method `get`.
+     * A function declared in a TS namespace is not in a class at all, though the
+     * namespace is a class-kind scope: it keeps `Ns.name` (js_ts_nearest_container_is_class). */
+    TSNode s16_parent = ts_node_parent(node);
+    if (state->enclosing_class_qn &&
+        (ctx->language == CBM_LANG_JAVASCRIPT || ctx->language == CBM_LANG_TYPESCRIPT ||
+         ctx->language == CBM_LANG_TSX) &&
+        js_ts_nearest_container_is_class(node) &&
+        !(strcmp(ts_node_type(node), "method_definition") == 0 && !ts_node_is_null(s16_parent) &&
+          strcmp(ts_node_type(s16_parent), "class_body") == 0) &&
+        !node_kind_is_field_value(node)) {
+        const char *cls = state->enclosing_class_qn;
+        const char *outer = state->enclosing_func_qn;
+        size_t cl = strlen(cls);
+        if (outer && strncmp(outer, cls, cl) == 0 && (outer[cl] == '\0' || outer[cl] == '.')) {
+            return NULL;
+        }
+        return cls;
+    }
     const char *outer_qn =
         ctx->language == CBM_LANG_PYTHON ? py_nearest_scope_qn(state) : state->enclosing_class_qn;
     if (outer_qn) {
         return cbm_arena_sprintf(ctx->arena, "%s.%s", outer_qn, qn_name);
+    }
+    /* TS: a literal's function held by a variable (typed, or untyped at file level) is
+     * `module.VAR<path>.key`
+     * (extract_defs.c extract_func_def, through the same helper). */
+    CBMTsHeld held;
+    if (cbm_ts_held_function(ctx->arena, node, ctx->source, ctx->language, &held) &&
+        !ts_node_is_null(held.var)) {
+        char *var = cbm_node_text(ctx->arena, held.var, ctx->source);
+        if (var && var[0]) {
+            return cbm_arena_sprintf(
+                ctx->arena, "%s%s.%s%s",
+                cbm_ts_held_holder_qn(ctx->arena, ctx->module_qn, ctx->project, ctx->rel_path, var),
+                held.path, qn_name, held.fence);
+        }
     }
     /* Java/Go: directory-based module so this enclosing-func QN matches the def
      * QN and the LSP caller_qn (the lsp_resolve join keys on exact equality). */
@@ -3086,6 +3193,7 @@ void cbm_extract_unified(CBMExtractCtx *ctx) {
     if (!spec) {
         return;
     }
+    cbm_ts_held_reset(); /* a new file's tree: the list-name cache keys on the old one */
 
     TSTreeCursor cursor = ts_tree_cursor_new(ctx->root);
     TSTreeCursor occurrence_cursor = ts_tree_cursor_copy(&cursor);
@@ -3216,4 +3324,5 @@ void cbm_extract_unified(CBMExtractCtx *ctx) {
     ctx->walk_nodes_visited = visited;
     ts_tree_cursor_delete(&occurrence_cursor);
     ts_tree_cursor_delete(&cursor);
+    cbm_ts_held_reset(); /* free it too: a worker thread that exits must not hold it */
 }

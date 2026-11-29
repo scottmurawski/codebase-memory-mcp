@@ -8,6 +8,7 @@
 #include "extract_node_stack.h"
 #include <stdint.h> // uint32_t
 #include <limits.h>
+#include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
 
@@ -1702,7 +1703,7 @@ static bool process_import_clause(CBMExtractCtx *ctx, TSNode clause, const char 
             }
             if (!ts_node_is_null(as_name)) {
                 char *name = cbm_node_text(a, as_name, ctx->source);
-                CBMImport imp = {.local_name = name, .module_path = path};
+                CBMImport imp = {.local_name = name, .module_path = path, .is_namespace = true};
                 cbm_imports_push(&ctx->result->imports, a, imp);
                 found = true;
             }
@@ -1849,10 +1850,503 @@ static bool process_commonjs_require(CBMExtractCtx *ctx, TSNode call) {
     return true;
 }
 
+/* True when `node` has an anonymous `type` keyword child: `export type { X } from`
+ * or the specifier `type X`. Either names a type, never a value a call can reach. */
+static bool es_has_type_keyword(TSNode node) {
+    uint32_t nc = ts_node_child_count(node);
+    for (uint32_t i = 0; i < nc; i++) {
+        TSNode c = ts_node_child(node, i);
+        if (!ts_node_is_named(c) && strcmp(ts_node_type(c), "type") == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Only a TOP-LEVEL import or export makes a file an ES module; an `export`
+ * inside `namespace X { ... }` leaves a global script a script. Asked only for
+ * import/export statements, so the parent lookup stays off the hot path. */
+static bool es_top_level(TSNode node) {
+    TSNode parent = ts_node_parent(node);
+    return ts_node_is_null(parent) || strcmp(ts_node_type(parent), "program") == 0;
+}
+
+/* The names a re-export statement exports from `path`, one reexport import each:
+ * `export { a, b as c } from './m'` -> (a, a), (c, b); `export * from './m'` -> (*, *);
+ * `export * as ns from './m'` -> (ns, *): ns IS module m, so `barrel.ns.fn` is m's own
+ * `fn` (ts_reexport_walk). Type-only re-exports name no value and push nothing. Import
+ * resolution follows these to the module that defines the name. */
+static void push_es_reexports(CBMExtractCtx *ctx, TSNode stmt, const char *path) {
+    CBMArena *a = ctx->arena;
+    if (es_has_type_keyword(stmt)) {
+        return;
+    }
+    bool star = false;
+    uint32_t nc = ts_node_child_count(stmt);
+    for (uint32_t i = 0; i < nc; i++) {
+        TSNode c = ts_node_child(stmt, i);
+        const char *ck = ts_node_type(c);
+        if (strcmp(ck, "namespace_export") == 0) {
+            /* `export * as ns` (or `as "ns"`): the one named child is the exported name. */
+            TSNode ns = ts_node_named_child_count(c) > 0 ? ts_node_named_child(c, 0) : (TSNode){0};
+            char *exported =
+                ts_node_is_null(ns) ? NULL : strip_quotes(a, cbm_node_text(a, ns, ctx->source));
+            if (exported && exported[0]) {
+                CBMImport imp = {
+                    .local_name = exported, .module_path = path, .member = "*", .reexport = true};
+                cbm_imports_push(&ctx->result->imports, a, imp);
+            }
+            return;
+        }
+        if (strcmp(ck, "*") == 0) {
+            star = true;
+            continue;
+        }
+        if (strcmp(ck, "export_clause") != 0) {
+            continue;
+        }
+        uint32_t sc = ts_node_named_child_count(c);
+        for (uint32_t k = 0; k < sc; k++) {
+            TSNode spec = ts_node_named_child(c, k);
+            if (strcmp(ts_node_type(spec), "export_specifier") != 0 || es_has_type_keyword(spec)) {
+                continue;
+            }
+            TSNode name = ts_node_child_by_field_name(spec, TS_FIELD("name"));
+            TSNode alias = ts_node_child_by_field_name(spec, TS_FIELD("alias"));
+            if (ts_node_is_null(name)) {
+                continue;
+            }
+            char *member = cbm_node_text(a, name, ctx->source);
+            char *exported = ts_node_is_null(alias) ? member : cbm_node_text(a, alias, ctx->source);
+            if (!member || !member[0] || !exported || !exported[0]) {
+                continue;
+            }
+            CBMImport imp = {
+                .local_name = exported, .module_path = path, .member = member, .reexport = true};
+            cbm_imports_push(&ctx->result->imports, a, imp);
+        }
+        return;
+    }
+    if (star) {
+        CBMImport imp = {.local_name = "*", .module_path = path, .member = "*", .reexport = true};
+        cbm_imports_push(&ctx->result->imports, a, imp);
+    }
+}
+
+/* `local` is the local name of a rename (`export { x as X }`: X, x), NULL otherwise. */
+static void push_es_export_name_local(CBMExtractCtx *ctx, const char *name, const char *local) {
+    CBMImportArray *arr = &ctx->result->imports;
+    if (!name || !name[0]) {
+        return;
+    }
+    if (arr->es_export_count == arr->es_export_cap) {
+        int ncap = arr->es_export_cap ? arr->es_export_cap * 2 : 8;
+        const char **grown =
+            (const char **)cbm_arena_alloc(ctx->arena, (size_t)ncap * sizeof(const char *));
+        const char **grown_locals =
+            (const char **)cbm_arena_alloc(ctx->arena, (size_t)ncap * sizeof(const char *));
+        if (!grown || !grown_locals) {
+            return;
+        }
+        memset(grown_locals, 0, (size_t)ncap * sizeof(const char *));
+        if (arr->es_export_count) {
+            memcpy(grown, arr->es_export_names, (size_t)arr->es_export_count * sizeof(char *));
+            if (arr->es_export_locals) {
+                memcpy(grown_locals, arr->es_export_locals,
+                       (size_t)arr->es_export_count * sizeof(char *));
+            }
+        }
+        arr->es_export_names = grown;
+        arr->es_export_locals = grown_locals;
+        arr->es_export_cap = ncap;
+    }
+    arr->es_export_locals[arr->es_export_count] =
+        local && local[0] && strcmp(local, name) != 0 ? local : NULL;
+    arr->es_export_names[arr->es_export_count++] = name;
+}
+
+static void push_es_export_name(CBMExtractCtx *ctx, const char *name) {
+    push_es_export_name_local(ctx, name, NULL);
+}
+
+/* The names a destructuring pattern binds: `{ a, b: c, d = 1, ...e }`, `[f, g]`. */
+static void push_es_pattern_names(CBMExtractCtx *ctx, TSNode pat, int depth) {
+    if (ts_node_is_null(pat) || depth > 4) {
+        return;
+    }
+    const char *k = ts_node_type(pat);
+    if (strcmp(k, "identifier") == 0 || strcmp(k, "shorthand_property_identifier_pattern") == 0) {
+        push_es_export_name(ctx, cbm_node_text(ctx->arena, pat, ctx->source));
+        return;
+    }
+    if (strcmp(k, "pair_pattern") == 0) {
+        push_es_pattern_names(ctx, ts_node_child_by_field_name(pat, TS_FIELD("value")), depth + 1);
+        return;
+    }
+    if (strcmp(k, "assignment_pattern") == 0 || strcmp(k, "object_assignment_pattern") == 0) {
+        push_es_pattern_names(ctx, ts_node_child_by_field_name(pat, TS_FIELD("left")), depth + 1);
+        return;
+    }
+    if (strcmp(k, "object_pattern") != 0 && strcmp(k, "array_pattern") != 0 &&
+        strcmp(k, "rest_pattern") != 0) {
+        return;
+    }
+    uint32_t nc = ts_node_named_child_count(pat);
+    for (uint32_t i = 0; i < nc; i++) {
+        push_es_pattern_names(ctx, ts_node_named_child(pat, i), depth + 1);
+    }
+}
+
+/* Record the declaration a default export names (`id` is its identifier). A
+ * second default export in one file is an error in TypeScript: keep the first. */
+static void es_set_default_export(CBMExtractCtx *ctx, TSNode id) {
+    if (ts_node_is_null(id) || ctx->result->imports.es_default_export ||
+        strcmp(ts_node_type(id), "identifier") != 0) {
+        return;
+    }
+    const char *n = cbm_node_text(ctx->arena, id, ctx->source);
+    if (n && n[0]) {
+        ctx->result->imports.es_default_export = n;
+    }
+}
+
+/* `export default function X` / `export default class X` / `export default X;`. */
+static bool es_is_default_export(TSNode stmt) {
+    uint32_t n = ts_node_child_count(stmt);
+    for (uint32_t i = 0; i < n; i++) {
+        TSNode c = ts_node_child(stmt, i);
+        if (!ts_node_is_named(c) && strcmp(ts_node_type(c), "default") == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void es_record_default_export(CBMExtractCtx *ctx, TSNode stmt) {
+    TSNode decl = ts_node_child_by_field_name(stmt, TS_FIELD("declaration"));
+    if (!ts_node_is_null(decl)) {
+        es_set_default_export(ctx, ts_node_child_by_field_name(decl, TS_FIELD("name")));
+        return;
+    }
+    es_set_default_export(ctx, ts_node_child_by_field_name(stmt, TS_FIELD("value")));
+}
+
+/* A top-level `export { x as X }` / `export { X }` with no `from`, or a
+ * destructured `export const { X } = o`: names the module exports that are
+ * not declarations of their own name. A plain `export function X` is a
+ * definition and the walk finds it by QN. */
+static void push_es_local_exports(CBMExtractCtx *ctx, TSNode stmt) {
+    if (es_has_type_keyword(stmt)) {
+        return;
+    }
+    if (es_is_default_export(stmt)) {
+        es_record_default_export(ctx, stmt);
+        return;
+    }
+    uint32_t nc = ts_node_named_child_count(stmt);
+    for (uint32_t i = 0; i < nc; i++) {
+        TSNode c = ts_node_named_child(stmt, i);
+        const char *ck = ts_node_type(c);
+        if (strcmp(ck, "export_clause") == 0) {
+            uint32_t sc = ts_node_named_child_count(c);
+            for (uint32_t s = 0; s < sc; s++) {
+                TSNode spec = ts_node_named_child(c, s);
+                if (strcmp(ts_node_type(spec), "export_specifier") != 0 ||
+                    es_has_type_keyword(spec)) {
+                    continue;
+                }
+                TSNode alias = ts_node_child_by_field_name(spec, TS_FIELD("alias"));
+                TSNode orig = ts_node_child_by_field_name(spec, TS_FIELD("name"));
+                TSNode name = ts_node_is_null(alias) ? orig : alias;
+                if (!ts_node_is_null(name)) {
+                    const char *exported = cbm_node_text(ctx->arena, name, ctx->source);
+                    /* `export { deleteCourt as delete }`: the walk reaches `delete`
+                     * through the declaration it renames. */
+                    const char *local = !ts_node_is_null(alias) && !ts_node_is_null(orig)
+                                            ? cbm_node_text(ctx->arena, orig, ctx->source)
+                                            : NULL;
+                    push_es_export_name_local(ctx, exported, local);
+                    if (exported && strcmp(exported, "default") == 0 && !ts_node_is_null(orig)) {
+                        es_set_default_export(ctx, orig); /* `export { X as default }` */
+                    }
+                }
+            }
+        } else if (strcmp(ck, "lexical_declaration") == 0 ||
+                   strcmp(ck, "variable_declaration") == 0) {
+            uint32_t dc = ts_node_named_child_count(c);
+            for (uint32_t d = 0; d < dc; d++) {
+                TSNode decl = ts_node_named_child(c, d);
+                if (strcmp(ts_node_type(decl), "variable_declarator") != 0) {
+                    continue;
+                }
+                TSNode name = ts_node_child_by_field_name(decl, TS_FIELD("name"));
+                const char *nk = ts_node_is_null(name) ? "" : ts_node_type(name);
+                if (strcmp(nk, "object_pattern") == 0 || strcmp(nk, "array_pattern") == 0) {
+                    push_es_pattern_names(ctx, name, 0);
+                }
+            }
+        }
+    }
+}
+
+/* One (holder, key, fn) triple of es_object_refs (cbm.h). */
+static void push_es_object_ref(CBMExtractCtx *ctx, const char *holder, const char *key,
+                               const char *fn) {
+    CBMImportArray *arr = &ctx->result->imports;
+    if (!holder || !key || !fn || !holder[0] || !key[0] || !fn[0] || strpbrk(key, "\"\\")) {
+        return; /* a quoted key with a quote or backslash: never read back plainly */
+    }
+    if (arr->es_object_ref_count == arr->es_object_ref_cap) {
+        int ncap = arr->es_object_ref_cap ? arr->es_object_ref_cap * 2 : 8;
+        const char **grown =
+            (const char **)cbm_arena_alloc(ctx->arena, (size_t)ncap * 3 * sizeof(const char *));
+        if (!grown) {
+            return;
+        }
+        if (arr->es_object_ref_count) {
+            memcpy(grown, arr->es_object_refs,
+                   (size_t)arr->es_object_ref_count * 3 * sizeof(const char *));
+        }
+        arr->es_object_refs = grown;
+        arr->es_object_ref_cap = ncap;
+    }
+    const char **t = &arr->es_object_refs[(size_t)arr->es_object_ref_count * 3];
+    t[0] = holder;
+    t[1] = key;
+    t[2] = fn;
+    arr->es_object_ref_count++;
+}
+
+/* A top-level `const X = { k: fn, fn2 }`, exported or not (`decl` is the
+ * lexical_declaration): each key whose value is a plain identifier, recorded as
+ * (X, k, fn) so `X.k()` reaches the function fn names instead of a same-named
+ * function of the module. `{...} as const` and `satisfies T` count. A spread may
+ * override every key before it, so those are dropped; a later duplicate key wins
+ * at lookup (the last triple). Inline function values are held functions
+ * (`module.X.k`) and are not recorded here. */
+static void push_es_object_refs(CBMExtractCtx *ctx, TSNode decl) {
+    TSNode kw = ts_node_child(decl, 0);
+    if (ts_node_is_null(kw) || strcmp(ts_node_type(kw), "const") != 0) {
+        return;
+    }
+    uint32_t dc = ts_node_named_child_count(decl);
+    for (uint32_t d = 0; d < dc; d++) {
+        TSNode vd = ts_node_named_child(decl, d);
+        if (strcmp(ts_node_type(vd), "variable_declarator") != 0) {
+            continue;
+        }
+        TSNode name = ts_node_child_by_field_name(vd, TS_FIELD("name"));
+        TSNode val = ts_node_child_by_field_name(vd, TS_FIELD("value"));
+        if (ts_node_is_null(name) || ts_node_is_null(val) ||
+            strcmp(ts_node_type(name), "identifier") != 0) {
+            continue;
+        }
+        for (int unwrap = 0; unwrap < 4 && !ts_node_is_null(val); unwrap++) {
+            const char *vk = ts_node_type(val);
+            if (strcmp(vk, "as_expression") != 0 && strcmp(vk, "satisfies_expression") != 0 &&
+                strcmp(vk, "parenthesized_expression") != 0) {
+                break;
+            }
+            val = ts_node_named_child(val, 0);
+        }
+        if (ts_node_is_null(val) || strcmp(ts_node_type(val), "object") != 0) {
+            continue;
+        }
+        const char *holder = cbm_node_text(ctx->arena, name, ctx->source);
+        int start = ctx->result->imports.es_object_ref_count;
+        uint32_t pc = ts_node_named_child_count(val);
+        for (uint32_t p = 0; p < pc; p++) {
+            TSNode prop = ts_node_named_child(val, p);
+            const char *pk = ts_node_type(prop);
+            if (strcmp(pk, "spread_element") == 0) {
+                ctx->result->imports.es_object_ref_count = start;
+            } else if (strcmp(pk, "shorthand_property_identifier") == 0) {
+                const char *id = cbm_node_text(ctx->arena, prop, ctx->source);
+                push_es_object_ref(ctx, holder, id, id);
+            } else if (strcmp(pk, "pair") == 0) {
+                TSNode key = ts_node_child_by_field_name(prop, TS_FIELD("key"));
+                TSNode value = ts_node_child_by_field_name(prop, TS_FIELD("value"));
+                if (ts_node_is_null(key) || ts_node_is_null(value) ||
+                    strcmp(ts_node_type(value), "identifier") != 0) {
+                    continue;
+                }
+                const char *kk = ts_node_type(key);
+                const char *k = NULL;
+                if (strcmp(kk, "property_identifier") == 0) {
+                    k = cbm_node_text(ctx->arena, key, ctx->source);
+                } else if (strcmp(kk, "string") == 0) {
+                    k = strip_quotes(ctx->arena, cbm_node_text(ctx->arena, key, ctx->source));
+                }
+                push_es_object_ref(ctx, holder, k, cbm_node_text(ctx->arena, value, ctx->source));
+            }
+        }
+    }
+}
+
+/* What a file writes over an object's keys, as "holder.key", or "holder.*" for a write
+ * that can reach any key. */
+typedef struct {
+    const char **items;
+    int count;
+    int cap;
+} EsKeyWrites;
+
+static void es_key_write_push(CBMExtractCtx *ctx, EsKeyWrites *w, const char *name) {
+    if (!name) {
+        return;
+    }
+    if (w->count == w->cap) {
+        int ncap = w->cap ? w->cap * 2 : 16;
+        const char **grown =
+            (const char **)cbm_arena_alloc(ctx->arena, (size_t)ncap * sizeof(const char *));
+        if (!grown) {
+            return;
+        }
+        if (w->count) {
+            memcpy(grown, w->items, (size_t)w->count * sizeof(const char *));
+        }
+        w->items = grown;
+        w->cap = ncap;
+    }
+    w->items[w->count++] = name;
+}
+
+/* The identifier under `(h as any)`, `h!`, `(h)`; NULL for anything else. */
+static const char *es_holder_name(CBMExtractCtx *ctx, TSNode n) {
+    while (!ts_node_is_null(n)) {
+        const char *k = ts_node_type(n);
+        if (strcmp(k, "identifier") == 0) {
+            return cbm_node_text(ctx->arena, n, ctx->source);
+        }
+        if (strcmp(k, "as_expression") != 0 && strcmp(k, "satisfies_expression") != 0 &&
+            strcmp(k, "parenthesized_expression") != 0 && strcmp(k, "non_null_expression") != 0) {
+            return NULL;
+        }
+        n = ts_node_named_child(n, 0);
+    }
+    return NULL;
+}
+
+/* `h.k = ...`, `h["k"] = ...`, `h[x] = ...`. Only a holder's own key: `h.k.j = ...` leaves
+ * the function under `h.k` where it was. */
+static void es_note_key_write(CBMExtractCtx *ctx, EsKeyWrites *w, TSNode left) {
+    const char *k = ts_node_type(left);
+    bool member = strcmp(k, "member_expression") == 0;
+    if (!member && strcmp(k, "subscript_expression") != 0) {
+        return;
+    }
+    const char *holder = es_holder_name(ctx, ts_node_child_by_field_name(left, TS_FIELD("object")));
+    if (!holder) {
+        return;
+    }
+    TSNode key = member ? ts_node_child_by_field_name(left, TS_FIELD("property"))
+                        : ts_node_child_by_field_name(left, TS_FIELD("index"));
+    const char *written = "*";
+    if (member && !ts_node_is_null(key)) {
+        written = cbm_node_text(ctx->arena, key, ctx->source);
+    } else if (!ts_node_is_null(key) && strcmp(ts_node_type(key), "string") == 0) {
+        written = strip_quotes(ctx->arena, cbm_node_text(ctx->arena, key, ctx->source));
+    }
+    es_key_write_push(ctx, w, cbm_arena_sprintf(ctx->arena, "%s.%s", holder, written));
+}
+
+/* `Object.assign(h, ...)` can write any key of h. */
+static void es_note_object_assign(CBMExtractCtx *ctx, EsKeyWrites *w, TSNode call) {
+    TSNode f = ts_node_child_by_field_name(call, TS_FIELD("function"));
+    if (ts_node_is_null(f) || strcmp(ts_node_type(f), "member_expression") != 0 ||
+        strcmp(cbm_node_text(ctx->arena, f, ctx->source), "Object.assign") != 0) {
+        return;
+    }
+    TSNode args = ts_node_child_by_field_name(call, TS_FIELD("arguments"));
+    uint32_t count = ts_node_is_null(args) ? 0 : ts_node_named_child_count(args);
+    for (uint32_t i = 0; i < count; i++) {
+        TSNode a = ts_node_named_child(args, i);
+        if (strcmp(ts_node_type(a), "comment") != 0) {
+            const char *holder = es_holder_name(ctx, a);
+            if (holder) {
+                es_key_write_push(ctx, w, cbm_arena_sprintf(ctx->arena, "%s.*", holder));
+            }
+            return;
+        }
+    }
+}
+
+static int es_key_write_cmp(const void *pa, const void *pb) {
+    return strcmp(*(const char *const *)pa, *(const char *const *)pb);
+}
+
+static bool es_key_written(const EsKeyWrites *w, const char *name) {
+    return name && bsearch(&name, w->items, (size_t)w->count, sizeof(const char *),
+                           es_key_write_cmp) != NULL;
+}
+
+/* Drops each es_object_refs triple whose key the file writes over anywhere: `tx.k()` need
+ * not reach the function the literal named. By spelling, file-wide, as the TS resolver
+ * reads it (ts_held_key_replaced): a miss beats a link the call cannot reach. */
+static void drop_es_written_refs(CBMExtractCtx *ctx, EsKeyWrites *w) {
+    CBMImportArray *arr = &ctx->result->imports;
+    if (w->count == 0 || arr->es_object_ref_count == 0) {
+        return;
+    }
+    qsort(w->items, (size_t)w->count, sizeof(const char *), es_key_write_cmp);
+    int kept = 0;
+    for (int i = 0; i < arr->es_object_ref_count; i++) {
+        const char **t = &arr->es_object_refs[(size_t)i * 3];
+        if (es_key_written(w, cbm_arena_sprintf(ctx->arena, "%s.%s", t[0], t[1])) ||
+            es_key_written(w, cbm_arena_sprintf(ctx->arena, "%s.*", t[0]))) {
+            continue;
+        }
+        if (kept != i) {
+            memcpy(&arr->es_object_refs[(size_t)kept * 3], t, 3 * sizeof(const char *));
+        }
+        kept++;
+    }
+    arr->es_object_ref_count = kept;
+}
+
+/* `import('./x')` with a literal specifier: a dynamic import. It binds no name
+ * of its own -- `const m = await import('./x')` names it, and one file often
+ * reuses `m` for many specifiers -- so it is recorded under a synthetic local,
+ * `import(<spec>)`, one per specifier, which the TS resolver looks up at the
+ * declarator (ts_lsp.c ts_dynamic_import_type). It is a real dependency, so
+ * it also draws an IMPORTS edge. A computed specifier is not followed. */
+static void process_es_dynamic_import(CBMExtractCtx *ctx, TSNode call) {
+    TSNode fn = ts_node_child_by_field_name(call, TS_FIELD("function"));
+    /* The type form the parser reads through a patched copy of the source is an
+     * identifier there and still spells `import` here (cbm.c cbm_ts_type_import_patch). */
+    if (ts_node_is_null(fn) ||
+        (strcmp(ts_node_type(fn), "import") != 0 &&
+         (strcmp(ts_node_type(fn), "identifier") != 0 ||
+          strcmp(cbm_node_text(ctx->arena, fn, ctx->source), "import") != 0))) {
+        return;
+    }
+    TSNode args = ts_node_child_by_field_name(call, TS_FIELD("arguments"));
+    TSNode spec = ts_node_is_null(args) ? args : ts_node_named_child(args, 0);
+    if (ts_node_is_null(spec) || strcmp(ts_node_type(spec), "string") != 0) {
+        return;
+    }
+    char *path = strip_quotes(ctx->arena, cbm_node_text(ctx->arena, spec, ctx->source));
+    if (!path || !path[0]) {
+        return;
+    }
+    const char *local = cbm_arena_sprintf(ctx->arena, "import(%s)", path);
+    for (int i = 0; local && i < ctx->result->imports.count; i++) {
+        const CBMImport *seen = &ctx->result->imports.items[i];
+        if (seen->local_name && strcmp(seen->local_name, local) == 0) {
+            return; /* one record per specifier */
+        }
+    }
+    if (local) {
+        CBMImport imp = {.local_name = local, .module_path = path};
+        cbm_imports_push(&ctx->result->imports, ctx->arena, imp);
+    }
+}
+
 static void walk_es_imports(CBMExtractCtx *ctx, TSNode root) {
     TSNodeStack stack;
     ts_nstack_init(&stack, ctx, CBM_SZ_512);
     ts_nstack_push(&stack, root);
+    EsKeyWrites key_writes = {0};
 
     while (stack.count > 0) {
         TSNode node = ts_nstack_pop(&stack);
@@ -1860,10 +2354,16 @@ static void walk_es_imports(CBMExtractCtx *ctx, TSNode root) {
         bool push_children = true;
 
         if (strcmp(kind, "import_statement") == 0) {
+            if (es_top_level(node)) {
+                ctx->result->imports.es_module_syntax = true;
+            }
             if (process_es_import_statement(ctx, node)) {
                 push_children = false;
             }
         } else if (strcmp(kind, "export_statement") == 0) {
+            if (es_top_level(node)) {
+                ctx->result->imports.es_module_syntax = true;
+            }
             /* Re-export: `export { x } from './mod'` / `export * from './mod'`.
              * It carries a `source` string just like an import and creates the
              * same module dependency. */
@@ -1874,26 +2374,198 @@ static void walk_es_imports(CBMExtractCtx *ctx, TSNode root) {
                     /* A re-export binds no local name in this file. */
                     CBMImport imp = {.local_name = path_last(ctx->arena, path),
                                      .module_path = path,
+                                     .export_from = true,
                                      .local_name_synthesized = true};
                     cbm_imports_push(&ctx->result->imports, ctx->arena, imp);
+                    push_es_reexports(ctx, node, path);
                 }
+            } else if (es_top_level(node)) {
+                push_es_local_exports(ctx, node);
+            }
+        } else if (strcmp(kind, "lexical_declaration") == 0) {
+            TSNode parent = ts_node_parent(node);
+            if (es_top_level(node) ||
+                (!ts_node_is_null(parent) &&
+                 strcmp(ts_node_type(parent), "export_statement") == 0 && es_top_level(parent))) {
+                push_es_object_refs(ctx, node);
             }
         } else if (strcmp(kind, "call_expression") == 0) {
             /* CommonJS require() — only consume the node if we recognized
              * it as a require call; otherwise keep traversing the children. */
             if (process_commonjs_require(ctx, node)) {
                 push_children = false;
+            } else {
+                process_es_dynamic_import(ctx, node);
+                es_note_object_assign(ctx, &key_writes, node);
             }
+        } else if (strcmp(kind, "assignment_expression") == 0 ||
+                   strcmp(kind, "augmented_assignment_expression") == 0) {
+            es_note_key_write(ctx, &key_writes,
+                              ts_node_child_by_field_name(node, TS_FIELD("left")));
         }
 
         if (push_children) {
             ts_nstack_push_children(&stack, node);
         }
     }
+    drop_es_written_refs(ctx, &key_writes);
+}
+
+/* Room for one more pass-through binding: the three arrays double from the arena
+ * when full, so a design-system barrel importing hundreds of components passes
+ * every one on. False only when the arena is exhausted. */
+static bool ns_pass_room(CBMArena *a, const char ***locals, const char ***members,
+                         const char ***paths, int *cap, int count) {
+    if (count < *cap) {
+        return true;
+    }
+    int ncap = *cap ? *cap * 2 : 64;
+    const char **nl = (const char **)cbm_arena_alloc(a, (size_t)ncap * sizeof(const char *));
+    const char **nm = (const char **)cbm_arena_alloc(a, (size_t)ncap * sizeof(const char *));
+    const char **np = (const char **)cbm_arena_alloc(a, (size_t)ncap * sizeof(const char *));
+    if (!nl || !nm || !np) {
+        return false;
+    }
+    if (count > 0) {
+        memcpy(nl, *locals, (size_t)count * sizeof(const char *));
+        memcpy(nm, *members, (size_t)count * sizeof(const char *));
+        memcpy(np, *paths, (size_t)count * sizeof(const char *));
+    }
+    *locals = nl;
+    *members = nm;
+    *paths = np;
+    *cap = ncap;
+    return true;
+}
+
+/* An import a file passes on (a SaaS app's `*-helpers.ts`) is recorded as the
+ * re-export it is equivalent to, so `import { x } from './helpers'` reaches the
+ * definition instead of stopping at a helper that defines no `x`:
+ *   `import * as dal from './data'; export { dal }`  = `export * as dal from`
+ *   `import { a as b } from './m'; export { b as c }` = `export { a as c } from`
+ *   `import X from './m'; export { X }`              = `export { default as X } from`
+ * Top level only; type-only imports, specifiers and exports are skipped. */
+static void push_es_import_passthroughs(CBMExtractCtx *ctx) {
+    const char **locals = NULL;
+    const char **members = NULL;
+    const char **paths = NULL;
+    int cap = 0;
+    int count = 0;
+#define NS_PASS_ROOM() ns_pass_room(ctx->arena, &locals, &members, &paths, &cap, count)
+    /* A cursor, not ts_node_named_child(root, i): indexed child access walks
+     * from the first child, so a wide file would cost quadratic time. */
+    TSTreeCursor cur = ts_tree_cursor_new(ctx->root);
+    for (bool more = ts_tree_cursor_goto_first_child(&cur); more;
+         more = ts_tree_cursor_goto_next_sibling(&cur)) {
+        TSNode stmt = ts_tree_cursor_current_node(&cur);
+        if (strcmp(ts_node_type(stmt), "import_statement") != 0 || es_has_type_keyword(stmt)) {
+            continue;
+        }
+        TSNode src = find_es_source_node(stmt);
+        char *path = ts_node_is_null(src)
+                         ? NULL
+                         : strip_quotes(ctx->arena, cbm_node_text(ctx->arena, src, ctx->source));
+        uint32_t sc = ts_node_named_child_count(stmt);
+        for (uint32_t k = 0; path && path[0] && k < sc; k++) {
+            TSNode clause = ts_node_named_child(stmt, k);
+            if (strcmp(ts_node_type(clause), "import_clause") != 0) {
+                continue;
+            }
+            uint32_t cc = ts_node_named_child_count(clause);
+            for (uint32_t m = 0; m < cc && NS_PASS_ROOM(); m++) {
+                TSNode part = ts_node_named_child(clause, m);
+                const char *pk = ts_node_type(part);
+                if (strcmp(pk, "identifier") == 0) {
+                    locals[count] = cbm_node_text(ctx->arena, part, ctx->source);
+                    members[count] = "default";
+                    paths[count] = path;
+                    count += locals[count] && locals[count][0] ? 1 : 0;
+                } else if (strcmp(pk, "namespace_import") == 0 &&
+                           ts_node_named_child_count(part) > 0) {
+                    locals[count] = cbm_node_text(
+                        ctx->arena,
+                        ts_node_named_child(part, ts_node_named_child_count(part) - SKIP_ONE),
+                        ctx->source);
+                    members[count] = "*";
+                    paths[count] = path;
+                    count += locals[count] && locals[count][0] ? 1 : 0;
+                } else if (strcmp(pk, "named_imports") == 0) {
+                    uint32_t ic = ts_node_named_child_count(part);
+                    for (uint32_t s = 0; s < ic && NS_PASS_ROOM(); s++) {
+                        TSNode spec = ts_node_named_child(part, s);
+                        if (strcmp(ts_node_type(spec), "import_specifier") != 0 ||
+                            es_has_type_keyword(spec)) {
+                            continue;
+                        }
+                        TSNode orig = ts_node_child_by_field_name(spec, TS_FIELD("name"));
+                        TSNode alias = ts_node_child_by_field_name(spec, TS_FIELD("alias"));
+                        if (ts_node_is_null(orig)) {
+                            continue;
+                        }
+                        const char *member = cbm_node_text(ctx->arena, orig, ctx->source);
+                        locals[count] = ts_node_is_null(alias)
+                                            ? member
+                                            : cbm_node_text(ctx->arena, alias, ctx->source);
+                        members[count] = member;
+                        paths[count] = path;
+                        count += member && member[0] && locals[count] && locals[count][0] ? 1 : 0;
+                    }
+                }
+            }
+        }
+    }
+    ts_tree_cursor_reset(&cur, ctx->root);
+    for (bool more = count > 0 && ts_tree_cursor_goto_first_child(&cur); more;
+         more = ts_tree_cursor_goto_next_sibling(&cur)) {
+        TSNode stmt = ts_tree_cursor_current_node(&cur);
+        if (strcmp(ts_node_type(stmt), "export_statement") != 0 || es_has_type_keyword(stmt) ||
+            !ts_node_is_null(ts_node_child_by_field_name(stmt, TS_FIELD("source")))) {
+            continue;
+        }
+        uint32_t sc = ts_node_named_child_count(stmt);
+        for (uint32_t s = 0; s < sc; s++) {
+            TSNode clause = ts_node_named_child(stmt, s);
+            if (strcmp(ts_node_type(clause), "export_clause") != 0) {
+                continue;
+            }
+            uint32_t ec = ts_node_named_child_count(clause);
+            for (uint32_t e = 0; e < ec; e++) {
+                TSNode spec = ts_node_named_child(clause, e);
+                if (strcmp(ts_node_type(spec), "export_specifier") != 0 ||
+                    es_has_type_keyword(spec)) {
+                    continue;
+                }
+                TSNode orig = ts_node_child_by_field_name(spec, TS_FIELD("name"));
+                TSNode alias = ts_node_child_by_field_name(spec, TS_FIELD("alias"));
+                if (ts_node_is_null(orig)) {
+                    continue;
+                }
+                const char *name = cbm_node_text(ctx->arena, orig, ctx->source);
+                const char *exported =
+                    ts_node_is_null(alias) ? name : cbm_node_text(ctx->arena, alias, ctx->source);
+                if (!name || !exported || !exported[0] || strcmp(exported, "default") == 0) {
+                    continue;
+                }
+                for (int b = 0; b < count; b++) {
+                    if (strcmp(locals[b], name) == 0) {
+                        CBMImport imp = {.local_name = exported,
+                                         .module_path = paths[b],
+                                         .member = members[b],
+                                         .reexport = true};
+                        cbm_imports_push(&ctx->result->imports, ctx->arena, imp);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+#undef NS_PASS_ROOM
+    ts_tree_cursor_delete(&cur);
 }
 
 static void parse_es_imports(CBMExtractCtx *ctx) {
     walk_es_imports(ctx, ctx->root);
+    push_es_import_passthroughs(ctx);
 }
 
 // --- Java imports ---

@@ -24,6 +24,9 @@ typedef enum {
      * Ordinary call resolution keeps its historical language-specific choice,
      * but a function value cannot name one materialized definition exactly. */
     CBM_FUNC_FLAG_AMBIGUOUS_BINDING = 1 << 10,
+    /* TS/JS only: registered by cbm_ts_stdlib_register (console.log, Array.map).
+     * A call the resolver binds to one is proven to leave the project. */
+    CBM_FUNC_FLAG_TS_BUILTIN = 1 << 12,
     /* Go only: a package-level value (`var`/`const`), registered so `pkg.V`
      * and a bare `V` of another file have its declared type: the signature's
      * single result. Never a call target. */
@@ -48,6 +51,10 @@ typedef struct {
     /* Callable identity (#2061): this overload's signature suffix; its graph
      * QN is qualified_name + sig. NULL = none (always, until enabled). */
     const char *sig;
+    /* TS only: an annotated variable (`export const CHECKS: Check[] = [...]`)
+     * registered as a value. `signature` is NULL and this is its declared type,
+     * so an importing file can type the name; NULL for every real function. */
+    const CBMType *value_type;
 } CBMRegisteredFunc;
 
 // Registered type with fields and method names.
@@ -59,6 +66,10 @@ typedef struct {
     const char **method_names;     // NULL-terminated (short names)
     const char **method_qns;       // NULL-terminated (qualified names, parallel)
     const char **embedded_types;   // NULL-terminated (embedded/anonymous field type QNs)
+    // TS only, parallel to embedded_types, NULL = every entry whole: a part of an
+    // intersection alias keeps only some members (`Omit<A, "x"> & B`). An entry is NULL
+    // (all members), "-a|b" (all but these) or "+a|b" (only these; "+" = none).
+    const char **embedded_keys;
     const char *alias_of;          // QN of aliased type (type Foo = Bar), NULL if not alias
     const char **type_param_names; // NULL-terminated, e.g., ["T", "K", NULL] for template classes
     bool is_interface;
@@ -78,6 +89,14 @@ typedef struct {
     // so this is the only way to bind a short name through `using` directives and
     // enclosing namespaces (#2120). NULL for nested types and unknown namespaces.
     const char *namespace_qn;
+
+    // --- TS only ---
+    // Auto-registered receiver of minted object members (`Class.key.member` of a
+    // field's object literal, `T.prop.member` of an inline object type): it has no
+    // Class def of its own. Only such a type may stand in for a field whose type is
+    // unknown (ts_field_object_member_type); a real class that merely shares the
+    // `Owner.field` QN (a merged `namespace Owner { class field }`) may not.
+    bool is_member_object;
 
     // --- Member lookup (member_walk.h), every object-oriented engine ---
     // The type's ancestry as data: one entry per supertype, in source order.
@@ -293,6 +312,15 @@ typedef struct CBMTypeRegistry {
     const char **export_keys;
     const char **export_targets;
     int export_count;
+
+    /* TS only: every module-level Variable with an OPAQUE value (a call, `new`,
+     * `await`, a bare name; CBMLSPDef.ts_opaque_value), typed or not, one func
+     * entry each (QN and short name only), in a registry of its own so no
+     * ordinary lookup ever answers with one. It lets the resolver tell that an
+     * imported name is a VALUE (`export const logger = createLogger()`), never
+     * the module, even when nothing else about the variable is known. NULL =
+     * none recorded. */
+    struct CBMTypeRegistry *ts_values;
 
     /* Member-lookup orders per type (member_walk.h CBMMemberOrders), or NULL.
      * A shared registry's builder fills and seals them before the seal of

@@ -126,8 +126,8 @@ static bool local_name_span_from_json(const char *props_json, const char **out, 
 
 /* The graph node whose QN is cbm_pipeline_fqn_compute(project, rel_path, name),
  * or NULL. The one place this pass computes a transient QN for a lookup. */
-static const cbm_gbuf_node_t *pc_find_by_computed_qn(const cbm_gbuf_t *gbuf, const char *project,
-                                                     const char *rel_path, const char *name) {
+const cbm_gbuf_node_t *cbm_pipeline_find_by_computed_qn(const cbm_gbuf_t *gbuf, const char *project,
+                                                        const char *rel_path, const char *name) {
     char *qn = cbm_pipeline_fqn_compute(project, rel_path, name);
     const cbm_gbuf_node_t *n = qn ? cbm_gbuf_find_by_qn(gbuf, qn) : NULL;
     free(qn);
@@ -162,6 +162,9 @@ static int build_import_map(cbm_pipeline_ctx_t *ctx, const char *rel_path, CBMLa
             if (!target) {
                 continue;
             }
+            target = cbm_pipeline_ts_import_definer(ctx->gbuf, ctx->project_name,
+                                                    cbm_language_for_filename(rel_path), result,
+                                                    imp->local_name, target);
             keys[count] = strdup(imp->local_name);
             vals[count] = target->qualified_name; /* borrowed from gbuf */
             count++;
@@ -182,7 +185,7 @@ static int build_import_map(cbm_pipeline_ctx_t *ctx, const char *rel_path, CBMLa
 
     /* Slow path: scan graph buffer IMPORTS edges + parse JSON properties */
     const cbm_gbuf_node_t *file_node =
-        pc_find_by_computed_qn(ctx->gbuf, ctx->project_name, rel_path, "__file__");
+        cbm_pipeline_find_by_computed_qn(ctx->gbuf, ctx->project_name, rel_path, "__file__");
     if (!file_node) {
         return 0;
     }
@@ -216,6 +219,9 @@ static int build_import_map(cbm_pipeline_ctx_t *ctx, const char *rel_path, CBMLa
         }
         char *key = cbm_strndup(name, name_len);
         if (key) {
+            target = cbm_pipeline_ts_import_definer(ctx->gbuf, ctx->project_name,
+                                                    cbm_language_for_filename(rel_path), result,
+                                                    key, target);
             keys[count] = key;
             vals[count] = target->qualified_name;
             count++;
@@ -287,7 +293,7 @@ static const cbm_gbuf_node_t *pc_module_var(const cbm_gbuf_t *gbuf, const char *
     if (!file_rel) {
         return NULL;
     }
-    const cbm_gbuf_node_t *n = pc_find_by_computed_qn(gbuf, project, file_rel, name);
+    const cbm_gbuf_node_t *n = cbm_pipeline_find_by_computed_qn(gbuf, project, file_rel, name);
     return (n && n->label && strcmp(n->label, "Variable") == 0) ? n : NULL;
 }
 
@@ -483,8 +489,8 @@ static void pc_external_import_index_build(cbm_external_import_index_t *index,
     void *blocked = (void *)pc_import_blocked;
     for (int i = 0; i < imports->count; i++) {
         const CBMImport *imp = &imports->items[i];
-        if (!imp->local_name || !imp->local_name[0]) {
-            continue;
+        if (!imp->local_name || !imp->local_name[0] || imp->reexport) {
+            continue; /* a re-export binds no local name */
         }
         const CBMImport *prev = cbm_ht_get(index->by_local, imp->local_name);
         bool external = pc_import_may_be_external(lang, imp);
@@ -494,7 +500,8 @@ static void pc_external_import_index_build(cbm_external_import_index_t *index,
             cbm_ht_set(index->by_local, imp->local_name, blocked);
         }
     }
-    const cbm_gbuf_node_t *file_node = pc_find_by_computed_qn(gbuf, project, rel, "__file__");
+    const cbm_gbuf_node_t *file_node =
+        cbm_pipeline_find_by_computed_qn(gbuf, project, rel, "__file__");
     const cbm_gbuf_edge_t **edges = NULL;
     int edge_count = 0;
     if (!file_node || cbm_gbuf_find_edges_by_source_type(gbuf, file_node->id, "IMPORTS", &edges,
@@ -904,7 +911,7 @@ static const cbm_gbuf_node_t *calls_find_source(cbm_pipeline_ctx_t *ctx, const c
         }
     }
     if (!src) {
-        src = pc_find_by_computed_qn(ctx->gbuf, ctx->project_name, rel, "__file__");
+        src = cbm_pipeline_find_by_computed_qn(ctx->gbuf, ctx->project_name, rel, "__file__");
     }
     return src;
 }
@@ -1080,9 +1087,11 @@ static bool calls_emit_lsp_target(cbm_pipeline_ctx_t *ctx, const CBMCall *call,
 static cbm_resolution_t calls_registry_resolution(
     cbm_pipeline_ctx_t *ctx, const CBMCall *call, const char *module_qn, const char **imp_keys,
     const char **imp_vals, int imp_count, CBMLanguage lang, bool rust_external,
-    bool php_vendor_call, bool java_external, bool caller_test, const cbm_site_answer_t *scoped) {
+    bool php_vendor_call, bool java_external, bool caller_test, bool ts_builtin,
+    const CBMResolvedCallArray *lsp_calls, const CBMImportArray *imports,
+    const cbm_site_answer_t *scoped) {
     cbm_resolution_t res = {0};
-    if (!rust_external && !php_vendor_call && !java_external) {
+    if (!rust_external && !php_vendor_call && !java_external && !ts_builtin) {
         /* MUST match pass_parallel.c. */
         if (scoped->verdict == CBM_SITE_PROVEN) {
             return scoped->res;
@@ -1096,6 +1105,53 @@ static cbm_resolution_t calls_registry_resolution(
          * builtins.dict.get). The vetoed answer becomes EMPTY here, before
          * the fallbacks below, so the route/HTTP classification still runs.
          * MUST match pass_parallel.c. */
+        /* `dal.giftCard.findUnique()` on `import * as dal from './barrel'`: the
+         * barrel only re-exports, so the registry's `barrel.giftCard.findUnique`
+         * names nothing. Followed through the re-exports, exactly or not at all.
+         * It also replaces a weak short-name guess (`findUnique` matched by name
+         * alone), which the weak-member guard would drop anyway. Before the veto,
+         * as in pass_parallel.c: a vetoed guess is not empty there when this
+         * runs. MUST match pass_parallel.c. */
+        /* The resolver named the module member: it outweighs a name match, which
+         * for `const { Page } = await import('./x')` is this file's own Variable. */
+        const char *dyn_member = cbm_pipeline_ts_dynamic_module_member(lsp_calls, call);
+        if (!res.qualified_name || res.qualified_name[0] == '\0' ||
+            cbm_suppress_weak_member_match(true, true, res.strategy) ||
+            /* `ns.name()` on `import * as ns`, guessed by suffix: the walk decides */
+            cbm_js_ts_namespace_suffix_pending(lang, imports, call->callee_name, res.strategy) ||
+            dyn_member) {
+            /* A local `await import` binding is what the call reads, over any static
+             * import of the same name. MUST match pass_parallel.c. */
+            const cbm_gbuf_node_t *via =
+                dyn_member ? NULL
+                           : cbm_pipeline_ts_module_path_target(ctx->gbuf, ctx->project_name, lang,
+                                                                call->callee_name, imp_keys,
+                                                                imp_vals, imp_count);
+            if (via) {
+                res = (cbm_resolution_t){.qualified_name = via->qualified_name,
+                                         .strategy = "import_map_reexport",
+                                         .confidence = 0.95,
+                                         .candidate_count = 1};
+            }
+            /* `m.fn()` on `const m = await import('./barrel')`: the resolver
+             * named the module, the barrel's re-exports name the definition. */
+            const cbm_gbuf_node_t *dyn = via ? NULL
+                                             : cbm_pipeline_ts_dynamic_import_target(
+                                                   ctx->gbuf, ctx->project_name, lang, dyn_member);
+            if (dyn) {
+                res = (cbm_resolution_t){.qualified_name = dyn->qualified_name,
+                                         .strategy = "dynamic_import_reexport",
+                                         .confidence = 0.95,
+                                         .candidate_count = 1};
+            } else if (!via && dyn_member &&
+                       (!strchr(call->callee_name, '.') ||
+                        (res.strategy && strncmp(res.strategy, "import_map", 10) == 0))) {
+                /* That module has no such function: a name it lacks, or a value. Never
+                 * this file's own binding, or a static import the local one shadows.
+                 * MUST match pass_parallel.c. */
+                res = (cbm_resolution_t){0};
+            }
+        }
         if (cbm_registry_name_guess_vetoed(ctx->registry, lang, &res)) {
             res = (cbm_resolution_t){0};
         }
@@ -1155,11 +1211,37 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
      * Service/route classification below still runs. Mirrors pass_parallel.c. */
     bool php_vendor_call = cbm_pipeline_php_vendor_call(php_vendor, result, call) ||
                            cbm_pipeline_lsp_external_receiver(lsp);
+    /* A TS/JS builtin target has no graph node and takes no name-only
+     * fallback. MUST match pass_parallel.c. */
+    bool ts_builtin = cbm_pipeline_lsp_builtin_target(lsp);
+    /* `tx.findMany()` on `const tx = { findMany: findManyTx }`: the function the
+     * key names, over the LSP's or the registry's same-named `findMany` of the
+     * module (a name guess). MUST match pass_parallel.c. */
+    if (!ts_builtin && !call->requires_lsp_resolution) {
+        const cbm_gbuf_node_t *lsp_node =
+            lsp ? cbm_pipeline_lsp_target_node(ctx->gbuf, ctx->project_name, lsp->callee_qn,
+                                               allow_tail)
+                : NULL;
+        const cbm_gbuf_node_t *held = cbm_pipeline_ts_object_ref_call(
+            ctx->gbuf, ctx->project_name, lang, module_qn, call->callee_name, imports, imp_keys,
+            imp_vals, imp_count, lsp_node ? lsp_node->qualified_name : NULL);
+        if (held && held->id != source_node->id) {
+            cbm_resolution_t res = {.qualified_name = held->qualified_name,
+                                    .strategy = "ts_object_ref",
+                                    .confidence = 0.95,
+                                    .candidate_count = 1};
+            evidence->calls_emitted |=
+                emit_classified_edge(ctx, call, source_node, held, &res, module_qn, imp_keys,
+                                     imp_vals, imp_count, false, route_mount, lang);
+            return SKIP_ONE;
+        }
+    }
     /* A Java call on a JDK/library type is never bound to a project method
      * found by name (no tail match, no registry guess). MUST match
      * pass_parallel.c. */
     bool java_external = cbm_pipeline_java_external_target(lang, lsp);
-    if (calls_emit_lsp_target(ctx, call, lsp, allow_tail, java_external, lang, imports, source_node,
+    if (!ts_builtin &&
+        calls_emit_lsp_target(ctx, call, lsp, allow_tail, java_external, lang, imports, source_node,
                               module_qn, imp_keys, imp_vals, imp_count, route_mount, evidence)) {
         return SKIP_ONE;
     }
@@ -1170,6 +1252,22 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
      * unresolved primitive expression such as `int + int` to an unrelated
      * project `operator+`, fabricating a CALLS edge. */
     if (call->requires_lsp_resolution) {
+        /* `<Page />` on a name out of `await import()`: the resolver named the
+         * module member, the module's exports name the definition. MUST match
+         * pass_parallel.c. */
+        const cbm_gbuf_node_t *tag = cbm_pipeline_ts_dynamic_import_target(
+            ctx->gbuf, ctx->project_name, lang,
+            cbm_pipeline_ts_dynamic_module_member(lsp_calls, call));
+        if (tag && tag->id != source_node->id) {
+            cbm_resolution_t res = {.qualified_name = tag->qualified_name,
+                                    .strategy = "dynamic_import_reexport",
+                                    .confidence = 0.95,
+                                    .candidate_count = 1};
+            evidence->calls_emitted |=
+                emit_classified_edge(ctx, call, source_node, tag, &res, module_qn, imp_keys,
+                                     imp_vals, imp_count, false, route_mount, lang);
+            return SKIP_ONE;
+        }
         return 0;
     }
 
@@ -1267,10 +1365,10 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
                                     lang, lsp->strategy, lsp->callee_qn, ctx->project_name);
     cbm_resolution_t res = {0};
     if (swift_candidates >= 0) {
-        res =
-            calls_registry_resolution(ctx, call, module_qn, imp_keys, imp_vals, imp_count, lang,
-                                      rust_external, php_vendor_call, java_external,
-                                      cbm_pipeline_caller_is_test(source_node, rel, lang), &scoped);
+        res = calls_registry_resolution(ctx, call, module_qn, imp_keys, imp_vals, imp_count, lang,
+                                        rust_external, php_vendor_call, java_external,
+                                        cbm_pipeline_caller_is_test(source_node, rel, lang),
+                                        ts_builtin, lsp_calls, imports, &scoped);
     }
     /* `p->open(fd)`: the registry does not split a callee on the arrow, and a
      * member is not a name it could resolve anyway. The object's type decides,
@@ -1413,12 +1511,49 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
         (lang == CBM_LANG_PHP && cbm_suppress_weak_member_match(true, true, res.strategy) &&
          cbm_pipeline_lsp_index_php_receiver_unindexed(lsp_index, lsp_calls, call,
                                                        ctx->registry)) ||
+        /* The JS/TS twin: the receiver's type is known and not a project type.
+         * MUST match pass_parallel.c exactly. */
+        cbm_pipeline_ts_receiver_type_unindexed(lang, lsp_calls, call, res.strategy,
+                                                ctx->registry) ||
+        /* ...nor a parameter call or a runtime-global member call onto this module's
+         * same-named declaration. MUST match pass_parallel.c exactly. */
+        cbm_pipeline_ts_not_module_decl(lang, lsp_calls, call, res.strategy) ||
+        /* ...nor a member call on an unknown call's result onto a literal's key.
+         * MUST match pass_parallel.c exactly. */
+        cbm_pipeline_ts_opaque_receiver(lang, lsp_calls, call, res.strategy) ||
+        /* JS/TS name-binding suppression: a package-imported, global or local
+         * name cannot be another project module's symbol. The language set is
+         * inside the predicate, shared with pass_parallel.c. */
+        (cbm_name_guess_strategy(res.strategy) &&
+         cbm_js_ts_binding_excludes_target(lang, imports, call->callee_name, res.qualified_name,
+                                           module_qn, ctx->gbuf, ctx->project_name, rel,
+                                           cbm_pipeline_get_pkgmap())) ||
+        /* ...nor can a package-rooted member call be this module's own
+         * declaration. MUST match pass_parallel.c exactly. */
+        cbm_js_ts_package_root_excludes_same_module(lang, imports, call->callee_name, res.strategy,
+                                                    ctx->gbuf, ctx->project_name, rel) ||
+        /* ...nor a bare call whose name this file imports. MUST match
+         * pass_parallel.c exactly. */
+        cbm_js_ts_import_bound_excludes_same_module(lang, imports, call->callee_name,
+                                                    res.strategy) ||
+        /* ...nor a named import's member call matched by suffix to a sibling
+         * file's method. MUST match pass_parallel.c exactly. */
+        cbm_js_ts_named_import_suffix_mismatch(lang, imports, call->callee_name, res.strategy,
+                                               res.qualified_name, ctx->gbuf) ||
+        /* ...nor an imported opaque VALUE's member call (`logger.info()`) linked
+         * to its module's own `info()`. MUST match pass_parallel.c exactly. */
+        cbm_js_ts_opaque_value_import_mismatch(lang, imports, call->callee_name, res.strategy,
+                                               res.qualified_name, ctx->gbuf, ctx->project_name) ||
         /* Same-module bound-receiver suppression (#1128): `axios.get()` with
          * axios imported must not bind the `get` this file happens to define.
-         * The language list is inside the helper - MUST match pass_parallel.c. */
-        cbm_suppress_same_module_bound_receiver(lang, call->is_method, call->callee_name,
-                                                res.qualified_name, res.strategy, imports,
-                                                call->receiver_is_amd_dependency);
+         * The language list is inside the helper - MUST match pass_parallel.c.
+         * Not a runtime global this file augments (`window.gtag()` beside
+         * `declare global`): the TS resolver's row says the file's own
+         * declaration runs. */
+        (cbm_suppress_same_module_bound_receiver(lang, call->is_method, call->callee_name,
+                                                 res.qualified_name, res.strategy, imports,
+                                                 call->receiver_is_amd_dependency) &&
+         !cbm_pipeline_ts_augmented_global(lang, lsp_calls, call));
 
     /* Service-pattern HTTP/ASYNC calls to an EXTERNAL client library (e.g.
      * `requests.get("/api/orders/{id}")`) resolve to a QN containing the library
@@ -1478,6 +1613,11 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
                                        res.strategy, target_node->label)) {
         return 0;
     }
+    /* S14: the call's shape cannot reach the target's kind. Needs the found
+     * node, so it joins drop_plain_call here. MUST match pass_parallel.c. */
+    drop_plain_call = drop_plain_call ||
+                      cbm_js_ts_call_shape_excludes_target(lang, call->callee_name, res.strategy,
+                                                           target_node, ctx->gbuf);
     evidence->candidate_qn = target_node->qualified_name;
     evidence->calls_emitted |=
         emit_classified_edge(ctx, call, source_node, target_node, &res, module_qn, imp_keys,

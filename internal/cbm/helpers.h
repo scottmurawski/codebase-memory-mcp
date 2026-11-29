@@ -401,4 +401,107 @@ char *cbm_fqn_folder(CBMArena *a, const char *project, const char *rel_dir);
  * shape that server-side route paths already use. NULL when empty/oversized. */
 const char *cbm_template_string_text(CBMArena *a, TSNode node, const char *source);
 
+// JS/TS: a function that is a member of the object literal a class field holds,
+// `key = { member: (id) => ..., stamp(n) { ... } }`: an arrow or function
+// expression that is a `pair` value, or a shorthand `method_definition`, in the
+// object literal that IS the field's value, with a plain identifier key. Sets the
+// field's and the member's name nodes. Shared by the defs extractor, which mints
+// the member as Method `Class.field.key`, and the call-scope extractor, which
+// names it the same caller; the two must agree or the edge is dropped at write.
+bool cbm_ts_field_object_member(TSNode node, TSNode *field_name, TSNode *key_name);
+
+// JS/TS: a component made by a wrapper call, `const Button = forwardRef((p, ref) =>
+// ...)`, also `memo(...)`, `React.forwardRef(...)`, `React.memo(...)` and nestings
+// such as `memo(forwardRef(...))`. The arrow is the component, so it is minted as
+// Function `Button` (no Variable) and is the caller of what its body calls; `<Button/>`
+// then resolves like any function component. `fn` is the wrapper's FIRST argument and
+// an arrow; anything else (a second `areEqual` argument, an identifier, an unknown
+// callee) is not a component definition. The defs extractor, the call-scope
+// extractor and the TS LSP all name the arrow through these two, so they agree.
+//   cbm_js_wrapped_component_fn    the arrow a declarator's `value` wraps, or a null node
+//   cbm_js_wrapped_component_name  the declarator name node an arrow is named by, or null
+TSNode cbm_js_wrapped_component_fn(TSNode value, const char *source);
+TSNode cbm_js_wrapped_component_name(TSNode fn, const char *source);
+
+// JS/TS: a pair arrow (or function expression) named `module.key` whose key the file
+// already declares at the top: `const joinFacility = vi.fn(); vi.mock('./f', () =>
+// ({ joinFacility: (...a) => joinFacility(...a) }))`. A key binds no name, so the call
+// inside means the top-level declaration; minted by its key, the arrow took that
+// declaration's QN and its call became a dropped self-call. Such an arrow gets no node:
+// the defs extractor, the call-scope extractor and the TS LSP all ask this, so they agree.
+// TS: the inline object type a FILE-LEVEL variable is declared with, whose function
+// members are Methods `module.VAR.member` (extract_defs.c) and whose values the TS
+// resolver types as that owner: the annotation `{...}`, or the element of `{...}[]` /
+// `readonly {...}[]` / `Array<{...}>` / `ReadonlyArray<{...}>` (`*list` set), else the
+// type of an `x as {...}` value. A null node otherwise, and for `const X: {...} =
+// {...}`, whose literal's functions already take `module.X.k`.
+TSNode cbm_ts_var_object_type(TSNode decl, const char *source, bool *list);
+
+// Not shadowed: an arrow a held literal names under its variable (cbm_ts_held_function,
+// which allocates its path in `a`), or one inside a class.
+bool cbm_js_pair_name_is_shadowed(CBMArena *a, TSNode fn, const char *source, CBMLanguage lang);
+
+// TS: a function an object or list literal holds, at any depth: the literal is a
+// variable's value (`const x: Check = {...}`, `CHECKS: Check[] = [{...}]`,
+// `readonly Check[]`, `Array<Check>`) or is under `satisfies`. An UNTYPED literal
+// (no type, or one naming no contract) is admitted only as a FILE-LEVEL variable's
+// value, and not when the file declares a type or interface of the variable's name
+// or default-exports it; otherwise its functions keep `module.key`. The function is named
+// `module.VAR` + `path` + `.key`, where `path` holds one segment per enclosing
+// object key (`.inner`) and per list element (`.<entry>`: the element's own `key`,
+// `name`, `id`, `label`, `code`, `slug`, `title` or `field` string, sanitized, else
+// its position `_<i>`), so two elements' same-named functions never merge.
+//   var       the variable's name node (NULL node when no variable holds it, such as
+//             `export default {...} satisfies Check`)
+//   contract  the type the function implements, set ONLY for a direct member of the
+//             typed literal or of a typed list's element; a function nested deeper
+//             gets a name but no type, so it never takes the type's dispatched calls
+//   path      "" for a direct member of an object; arena-allocated
+// TS/TSX only: the TS resolver also runs on JavaScript, so the gate lives here, not
+// at the call sites. Keys must be plain identifiers. Shared by the defs extractor
+// (which also gives the function `contract` as its base), the call-scope extractor
+// and the TS resolver: they must agree, or the function's own calls are dropped at
+// write. Each of them calls cbm_ts_held_reset() when it starts a file.
+//   fence     the QN suffix after the key (cbm_ts_typed_literal_fence of the ROOT
+//             holder's type, at EVERY depth): a nested key of a companion object
+//             (`const Api: Api = { users: { list } }`) is `module.Api.users.list#impl`,
+//             apart from the interface member `module.Api.users.list` the extractor
+//             mints for `interface Api { users: { list(): T } }`. All three producers
+//             append it; never NULL
+typedef struct {
+    TSNode var;
+    TSNode contract;
+    const char *path;
+    const char *fence;
+} CBMTsHeld;
+bool cbm_ts_held_function(CBMArena *a, TSNode fn, const char *source, CBMLanguage lang,
+                          CBMTsHeld *out);
+
+// Forget the per-thread list-name cache cbm_ts_held_function keeps. Its key (the
+// tree and the list's span) is unique only while one file's tree is alive.
+void cbm_ts_held_reset(void);
+
+// How many lists cbm_ts_held_function has built element names for, process-wide
+// (a test reads the difference across one index to prove a long list is built a
+// bounded number of times, not once per function it holds).
+long cbm_ts_held_list_builds(void);
+
+// The suffix a typed literal's function QN carries: "#impl" when the variable is named
+// like its type (`const Reporter: Reporter = {...}` beside `interface Reporter`, the
+// companion-object idiom), where `module.VAR.key` would be the interface member's own
+// QN and the two would merge into one node; "" otherwise. Takes the two name nodes
+// cbm_ts_held_function set (`contract`, `var`), appended after the key; a function
+// with no `contract` carries none. All three producers append it.
+const char *cbm_ts_typed_literal_fence(TSNode type_name, TSNode var_name, const char *source);
+
+// The `module.VAR` prefix of a held function's QN: the file's MODULE QN plus the
+// variable. In most files that equals the variable's own QN, but a folder's index.ts
+// drops `index` from its declarations (`dir/index.ts`'s `config` is `dir.config`, the
+// QN of module `dir/config.ts`), so a held function named from the declaration would
+// merge with the sibling module's `load`. Under the module QN it is
+// `dir.index.config.load`. The TS resolver already names callers from the module QN,
+// so all three producers agree. Falls back to the declaration QN when no module QN.
+char *cbm_ts_held_holder_qn(CBMArena *a, const char *module_qn, const char *project,
+                            const char *rel_path, const char *var);
+
 #endif // CBM_HELPERS_H

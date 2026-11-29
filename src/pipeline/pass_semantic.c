@@ -100,7 +100,7 @@ static int build_import_map(cbm_pipeline_ctx_t *ctx, const char *rel_path,
 
         for (int i = 0; i < result->imports.count; i++) {
             const CBMImport *imp = &result->imports.items[i];
-            if (!imp->local_name || !imp->local_name[0] || !imp->module_path) {
+            if (!imp->local_name || !imp->local_name[0] || !imp->module_path || imp->reexport) {
                 continue;
             }
             char *target_qn = cbm_pipeline_fqn_module(ctx->project_name, imp->module_path);
@@ -145,7 +145,8 @@ static int build_import_map(cbm_pipeline_ctx_t *ctx, const char *rel_path,
     for (int i = 0; i < edge_count; i++) {
         const cbm_gbuf_edge_t *e = edges[i];
         const cbm_gbuf_node_t *target = cbm_gbuf_find_by_id(ctx->gbuf, e->target_id);
-        if (!target || !e->properties_json) {
+        /* An ES re-export binds no local name. */
+        if (!target || !e->properties_json || strstr(e->properties_json, "\"reexport\":")) {
             continue;
         }
 
@@ -651,6 +652,14 @@ static void sem_process_def_edges(cbm_pipeline_ctx_t *ctx, const CBMDefinition *
             if (cbm_pipeline_php_vendor_bound(php_vendor, def->base_classes[b])) {
                 continue;
             }
+            /* A typed literal's package type is never a same-named project type.
+             * Mirrors pass_parallel.c. */
+            if (cbm_ts_literal_base_unbound(ctx->registry, lang, def->label, def->base_classes[b],
+                                            module_qn, imp_keys, imp_vals, imp_count,
+                                            &result->imports, ctx->gbuf, ctx->project_name,
+                                            fi->rel_path)) {
+                continue;
+            }
             /* An earlier sibling of the class body shadows every module or
              * imported name, so it needs no external-base gate. */
             const char *base_qn = cbm_registry_resolve_python_class_body_base(
@@ -816,10 +825,13 @@ int cbm_pipeline_pass_semantic(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *f
 
     /* ── Explicit-language override detection (full graph, serial) ── */
     int overrides = cbm_pipeline_override_explicit(ctx);
+    int dispatched = cbm_pipeline_ts_impl_dispatch(ctx);
 
     cbm_log_info("pass.done", "pass", "semantic", "inherits", itoa_log(inherits_count), "decorates",
                  itoa_log(decorates_count), "implements", itoa_log(implements_count), "overrides",
                  itoa_log(overrides), "errors", itoa_log(errors));
+    /* Own line: itoa_log has four TLS slots (pass_parallel.c). */
+    cbm_log_info("pass.semantic.ts_dispatch", "edges", itoa_log(dispatched));
     return 0;
 }
 
@@ -1070,5 +1082,183 @@ int cbm_pipeline_override_explicit(cbm_pipeline_ctx_t *ctx) {
     }
     ovr_walk_free(&walk);
     cbm_free(CBM_MEM_CLASS_SEMANTIC, classes.ids);
+    return created;
+}
+
+/* ── TS dispatch through a type's member onto its implementations ───────
+ *
+ * `check.sampleSql(n)` on a `DriftCheck` lands on the member `DriftCheck.sampleSql`,
+ * which has no body. The functions that run are the ones typed object literals
+ * hold (`DRIFT_CHECKS: DriftCheck[] = [{ sampleSql: (n) => ... }]`), each linked
+ * to the type by IMPLEMENTS/INHERITS (helpers.c cbm_ts_held_function).
+ * Every resolver-grade (`lsp_*`) call into the member is copied onto each
+ * same-named implementation, with the call's own properties and strategy
+ * `lsp_ts_impl_dispatch`; an implementation in a test file is reached only from
+ * test code. Edges already there are kept as they are. Serial, after calls and
+ * semantic, in both venues. */
+
+typedef struct {
+    int64_t caller;
+    int64_t impl;
+    char *props;
+} ts_dispatch_t;
+
+static bool ts_dispatch_owner(const cbm_gbuf_node_t *n) {
+    if (!n || !n->label || !n->file_path ||
+        (strcmp(n->label, "Interface") != 0 && strcmp(n->label, "Type") != 0)) {
+        return false;
+    }
+    return fp_ends_with(n->file_path, ".ts") || fp_ends_with(n->file_path, ".tsx") ||
+           fp_ends_with(n->file_path, ".mts") || fp_ends_with(n->file_path, ".cts");
+}
+
+static bool ts_dispatch_is_test(const cbm_gbuf_node_t *n) {
+    return n && n->properties_json && strstr(n->properties_json, "\"is_test\":true");
+}
+
+/* The call's properties with its strategy replaced. NULL when the call was not
+ * resolved by the type resolver (`lsp_*`): a name guess into a member is not
+ * evidence enough to fan out, and must not come out reading as resolved. */
+static char *ts_dispatch_props(const char *orig) {
+    static const char key[] = "\"strategy\":\"";
+    static const char strategy[] = "lsp_ts_impl_dispatch";
+    const char *k = orig ? strstr(orig, key) : NULL;
+    const char *v = k ? k + sizeof(key) - 1 : NULL;
+    const char *end = v ? strchr(v, '"') : NULL;
+    if (!end || strncmp(v, "lsp_", 4) != 0) {
+        return NULL;
+    }
+    size_t head = (size_t)(v - orig);
+    size_t tail = strlen(end);
+    char *out = cbm_alloc(CBM_MEM_CLASS_SEMANTIC, head + sizeof(strategy) - 1 + tail + 1);
+    if (out) {
+        memcpy(out, orig, head);
+        memcpy(out + head, strategy, sizeof(strategy) - 1);
+        memcpy(out + head + sizeof(strategy) - 1, end, tail + 1);
+    }
+    return out;
+}
+
+/* Every dispatch edge is drawn again from scratch. The full-load incremental
+ * route starts from the stored graph, and a stored dispatch edge was drawn from
+ * links and member calls that may have changed since (a literal that no longer
+ * `satisfies` its type, a renamed member); a full build starts with none. Not
+ * gated on a TS type still existing: removing the last one is exactly when a
+ * stored edge has nothing left to justify it. */
+static void ts_dispatch_drop_stale(cbm_gbuf_t *gb) {
+    const cbm_gbuf_edge_t **calls = NULL;
+    int call_count = 0;
+    if (cbm_gbuf_find_edges_by_type(gb, "CALLS", &calls, &call_count) != 0 || call_count <= 0) {
+        return;
+    }
+    /* Counted first: a build with no stored dispatch edge (every full build, every
+     * non-TS repo) pays one scan and no allocation. */
+    static const char marker[] = "\"strategy\":\"lsp_ts_impl_dispatch\"";
+    int matches = 0;
+    for (int i = 0; i < call_count; i++) {
+        if (calls[i]->properties_json && strstr(calls[i]->properties_json, marker)) {
+            matches++;
+        }
+    }
+    if (matches == 0) {
+        return;
+    }
+    const cbm_gbuf_edge_t **stale =
+        cbm_alloc(CBM_MEM_CLASS_SEMANTIC, (size_t)matches * sizeof(*stale));
+    if (!stale) {
+        return;
+    }
+    int n = 0;
+    for (int i = 0; i < call_count && n < matches; i++) {
+        if (calls[i]->properties_json && strstr(calls[i]->properties_json, marker)) {
+            stale[n++] = calls[i];
+        }
+    }
+    cbm_gbuf_delete_edges(gb, stale, n);
+    cbm_free(CBM_MEM_CLASS_SEMANTIC, stale);
+}
+
+int cbm_pipeline_ts_impl_dispatch(cbm_pipeline_ctx_t *ctx) {
+    if (!ctx || !ctx->gbuf) {
+        return 0;
+    }
+    ts_dispatch_drop_stale(ctx->gbuf);
+    ts_dispatch_t *todo = NULL;
+    int count = 0;
+    int cap = 0;
+    bool ok = true;
+    for (int t = 0; t < OVR_BASE_EDGE_TYPE_COUNT && ok; t++) {
+        const cbm_gbuf_edge_t **links = NULL;
+        int link_count = 0;
+        cbm_gbuf_find_edges_by_type(ctx->gbuf, ovr_base_edge_types[t], &links, &link_count);
+        for (int l = 0; l < link_count && ok; l++) {
+            const cbm_gbuf_node_t *impl = cbm_gbuf_find_by_id(ctx->gbuf, links[l]->source_id);
+            const cbm_gbuf_node_t *owner = cbm_gbuf_find_by_id(ctx->gbuf, links[l]->target_id);
+            if (!impl || !impl->label || strcmp(impl->label, "Function") != 0 || !impl->name ||
+                !ts_dispatch_owner(owner)) {
+                continue;
+            }
+            const cbm_gbuf_edge_t **members = NULL;
+            int member_count = 0;
+            cbm_gbuf_find_edges_by_source_type(ctx->gbuf, owner->id, "DEFINES_METHOD", &members,
+                                               &member_count);
+            for (int m = 0; m < member_count && ok; m++) {
+                const cbm_gbuf_node_t *member =
+                    cbm_gbuf_find_by_id(ctx->gbuf, members[m]->target_id);
+                if (!member || !member->name || strcmp(member->name, impl->name) != 0) {
+                    continue;
+                }
+                const cbm_gbuf_edge_t **calls = NULL;
+                int call_count = 0;
+                cbm_gbuf_find_edges_by_target_type(ctx->gbuf, member->id, "CALLS", &calls,
+                                                   &call_count);
+                for (int c = 0; c < call_count && ok; c++) {
+                    if (calls[c]->source_id == impl->id) {
+                        continue;
+                    }
+                    /* A test double (a typed literal in a test file) is reached only
+                     * from tests: production code never runs it. */
+                    if (ts_dispatch_is_test(impl) &&
+                        !ts_dispatch_is_test(cbm_gbuf_find_by_id(ctx->gbuf, calls[c]->source_id))) {
+                        continue;
+                    }
+                    if (count == cap) {
+                        int ncap = cap ? cap * 2 : 16;
+                        ts_dispatch_t *grown =
+                            cbm_realloc(CBM_MEM_CLASS_SEMANTIC, todo, (size_t)ncap * sizeof(*todo));
+                        if (!grown) {
+                            ok = false;
+                            break;
+                        }
+                        todo = grown;
+                        cap = ncap;
+                    }
+                    todo[count].caller = calls[c]->source_id;
+                    todo[count].impl = impl->id;
+                    todo[count].props = ts_dispatch_props(calls[c]->properties_json);
+                    count++;
+                }
+            }
+        }
+    }
+    /* Inserted after the walk: the lists above are the buffer's own indexes. An
+     * edge already there is left alone (an insert would re-pick its properties). */
+    int created = 0;
+    for (int i = 0; i < count; i++) {
+        const cbm_gbuf_edge_t **have = NULL;
+        int have_count = 0;
+        cbm_gbuf_find_edges_by_source_type(ctx->gbuf, todo[i].caller, "CALLS", &have, &have_count);
+        bool exists = false;
+        for (int h = 0; h < have_count && !exists; h++) {
+            exists = have[h]->target_id == todo[i].impl;
+        }
+        if (!exists && todo[i].props &&
+            cbm_gbuf_insert_edge(ctx->gbuf, todo[i].caller, todo[i].impl, "CALLS", todo[i].props) !=
+                0) {
+            created++;
+        }
+        cbm_free(CBM_MEM_CLASS_SEMANTIC, todo[i].props);
+    }
+    cbm_free(CBM_MEM_CLASS_SEMANTIC, todo);
     return created;
 }

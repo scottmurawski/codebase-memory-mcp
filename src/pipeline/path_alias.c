@@ -382,6 +382,30 @@ bool cbm_path_alias_resolve_into(const cbm_path_alias_map_t *map, const char *mo
     return true;
 }
 
+bool cbm_path_alias_matches_entry(const cbm_path_alias_map_t *map, const char *module_path) {
+    if (!map || !module_path) {
+        return false;
+    }
+    size_t mod_len = strlen(module_path);
+    for (int i = 0; i < map->count; i++) {
+        const cbm_path_alias_t *e = &map->entries[i];
+        if (!e->has_wildcard) {
+            if (strcmp(module_path, e->alias_prefix) == 0) {
+                return true;
+            }
+            continue;
+        }
+        size_t prefix_len = strlen(e->alias_prefix);
+        size_t suffix_len = strlen(e->alias_suffix);
+        if (mod_len >= prefix_len + suffix_len &&
+            strncmp(module_path, e->alias_prefix, prefix_len) == 0 &&
+            strcmp(module_path + mod_len - suffix_len, e->alias_suffix) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /* The result stays on the C allocator: its callers release it with free(). */
 char *cbm_path_alias_resolve(const cbm_path_alias_map_t *map, const char *module_path) {
     char buf[CBM_PATH_ALIAS_RESULT_MAX];

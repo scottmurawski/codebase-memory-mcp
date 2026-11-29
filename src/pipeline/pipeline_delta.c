@@ -590,6 +590,50 @@ static char *delta_owner_props(const char *project, const char *name, const char
     return out;
 }
 
+/* The IMPORTS edges out of the surviving JS/TS files. A re-extracted file
+ * that imports through a barrel (`export { X } from './x'`, a folder's
+ * index) is resolved by walking the barrel's IMPORTS edges to the module
+ * that defines X, and the guessed-call guard walks the same edges to decide
+ * what an import can reach (pass_definitions.c, pass_pkgmap.c). An unchanged
+ * barrel is only a proxy here, so without its edges both walks see a file
+ * that imports nothing, and every link through it is lost on an edit that a
+ * full build keeps. Only JS/TS sources: nothing else walks these edges, and
+ * the C include graph is far too large to load for no reader. Both endpoints
+ * pre-exist, so the patch never writes these back (delta_patch_edge).
+ * Returns the edges loaded, or -1 on a query failure. */
+static int64_t delta_preseed_js_imports(sqlite3 *db, const char *project, cbm_gbuf_t *gbuf) {
+    sqlite3_stmt *stmt = NULL;
+    /* CROSS JOIN pins nodes-first: File rows by (project, label), then each
+     * one's IMPORTS through idx_edges_source. */
+    if (sqlite3_prepare_v2(db,
+                           "SELECT e.source_id, e.target_id, e.properties FROM nodes s"
+                           " CROSS JOIN edges e ON e.source_id = s.id AND e.type = 'IMPORTS'"
+                           " WHERE s.project = ?1 AND s.label = 'File' AND ("
+                           " s.file_path LIKE '%.ts' OR s.file_path LIKE '%.tsx'"
+                           " OR s.file_path LIKE '%.mts' OR s.file_path LIKE '%.cts'"
+                           " OR s.file_path LIKE '%.js' OR s.file_path LIKE '%.jsx'"
+                           " OR s.file_path LIKE '%.mjs' OR s.file_path LIKE '%.cjs')"
+                           " ORDER BY e.id",
+                           CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK) {
+        return -1;
+    }
+    sqlite3_bind_text(stmt, 1, project, CBM_NOT_FOUND, SQLITE_TRANSIENT);
+    int64_t loaded = 0;
+    int step_rc;
+    while ((step_rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        int64_t src = sqlite3_column_int64(stmt, 0);
+        int64_t tgt = sqlite3_column_int64(stmt, 1);
+        const char *props = (const char *)sqlite3_column_text(stmt, 2);
+        /* an endpoint the proxy set leaves out is no walk target either */
+        if (cbm_gbuf_find_by_id(gbuf, src) && cbm_gbuf_find_by_id(gbuf, tgt) &&
+            cbm_gbuf_insert_edge(gbuf, src, tgt, "IMPORTS", props ? props : "{}") > 0) {
+            loaded++;
+        }
+    }
+    sqlite3_finalize(stmt);
+    return step_rc == SQLITE_DONE ? loaded : -1;
+}
+
 /* `props` (a JSON object) with a generated member's mark (cbm.h
  * CBM_PROP_GENERATED) added, or NULL when `generated` is NULL/empty
  * (CBM_MEM_CLASS_OTHER; the caller frees). */
@@ -692,6 +736,25 @@ int64_t cbm_delta_preseed(cbm_store_t *store, const char *project, cbm_gbuf_t *g
      * its owner (doc_links_pdf.c), so a re-resolved document needs it too.
      * Only where owner + name differs from the QN (delta_owner_props).
      *
+     * And a JS/TS File's "ts_exports": the names it exports explicitly,
+     * which shadow its `export *` in the re-export walk, and its "ts_default":
+     * the declaration `export default` names, and its "ts_export_locals" (the
+     * local names behind `export { x as X }`) (cbm_pipeline_ts_record_exports).
+     * json_patch onto '{}' drops whichever of them the file lacks. A file with
+     * renames always has "ts_exports" too, so the WHEN below covers it. Its
+     * "ts_object_refs" (`const X = { k: fn }`, cbm_pipeline_ts_object_ref_call)
+     * can stand alone, so the WHEN names it.
+     *
+     * And a JS/TS Variable's "ts_alias" (`export const calc = tryCalc`): a
+     * renamed import binds such a Variable itself (cbm_pipeline_ts_import_definer),
+     * so an importer re-resolved alone needs the mark its unchanged definer
+     * carries. An alias Variable's value is a bare name, never an axios client,
+     * so it never meets the http WHEN above. Its "ts_opaque" (a call, `new`,
+     * `await` or bare-name value, never an object literal) rides along, or alone:
+     * an importer's `x.info()` is then never the definer module's own `info()`
+     * (cbm_js_ts_opaque_value_import_mismatch). An axios client loses it, which
+     * only keeps the older behaviour.
+     *
      * And a generated member's mark (a Java record's implicit accessor, a
      * Method node): the registry seed reads it to register the member by
      * qualified name only, as the full build does (cbm_node_props_generated);
@@ -710,6 +773,19 @@ int64_t cbm_delta_preseed(cbm_store_t *store, const char *project, cbm_gbuf_t *g
             " AND instr(properties, '\"http_client\"') > 0"
             " THEN json_object('http_client', json_extract(properties, '$.http_client'),"
             " 'http_base_url', json_extract(properties, '$.http_base_url'))"
+            " WHEN label = 'Variable' AND instr(properties, '\"ts_alias\"') > 0"
+            " THEN json_object('ts_alias', json_extract(properties, '$.ts_alias'),"
+            " 'ts_opaque', json_extract(properties, '$.ts_opaque'))"
+            " WHEN label = 'Variable' AND instr(properties, '\"ts_opaque\"') > 0"
+            " THEN json_object('ts_opaque', json_extract(properties, '$.ts_opaque'))"
+            " WHEN label = 'File' AND (instr(properties, '\"ts_exports\"') > 0"
+            " OR instr(properties, '\"ts_default\"') > 0"
+            " OR instr(properties, '\"ts_object_refs\"') > 0)"
+            " THEN json_patch('{}', json_object("
+            "'ts_exports', json(json_extract(properties, '$.ts_exports')),"
+            " 'ts_export_locals', json(json_extract(properties, '$.ts_export_locals')),"
+            " 'ts_object_refs', json(json_extract(properties, '$.ts_object_refs')),"
+            " 'ts_default', json_extract(properties, '$.ts_default')))"
             " WHEN instr(properties, '\"param_default_mask\"') > 0"
             " THEN json_object('param_default_mask', json_extract(properties, "
             "'$.param_default_mask'),"
@@ -793,9 +869,17 @@ int64_t cbm_delta_preseed(cbm_store_t *store, const char *project, cbm_gbuf_t *g
         return -1;
     }
     cbm_gbuf_set_next_id(gbuf, max_id + 1);
+    /* After the watermark: edges draw ids from the same counter as nodes,
+     * and every id at or below max_id is a proxy's. */
+    int64_t imports = delta_preseed_js_imports(db, project, gbuf);
+    if (imports < 0) {
+        return -1;
+    }
     char seeded_buf[32];
+    char imports_buf[32];
     snprintf(seeded_buf, sizeof(seeded_buf), "%lld", (long long)seeded);
-    cbm_log_info("delta.preseed", "proxies", seeded_buf);
+    snprintf(imports_buf, sizeof(imports_buf), "%lld", (long long)imports);
+    cbm_log_info("delta.preseed", "proxies", seeded_buf, "js_imports", imports_buf);
     return max_id;
 }
 
@@ -1072,5 +1156,65 @@ int cbm_delta_patch(cbm_store_t *store, const char *project, cbm_gbuf_t *gbuf, i
     char remap_buf[32];
     snprintf(remap_buf, sizeof(remap_buf), "%lld", (long long)ctx.remapped);
     cbm_log_info("delta.patch", "nodes", nodes_buf, "edges", edges_buf, "remapped", remap_buf);
+    return 0;
+}
+
+/* TS implementation dispatch, recomputed over the patched staging graph. The
+ * closure route resolves against a proxy buffer with no edges, so the semantic
+ * pass's dispatch (pass_semantic.c cbm_pipeline_ts_impl_dispatch) sees neither
+ * the unchanged files' IMPLEMENTS/INHERITS links nor their DEFINES_METHOD edges,
+ * and the inbound snapshot restores stale dispatch edges by name. Like
+ * importance, the answer depends on the whole graph, so it is dropped and drawn
+ * again here, where the whole graph is first queryable. Same rule as the
+ * semantic pass -- KEEP IN SYNC: a Function linked by IMPLEMENTS/INHERITS to a TS
+ * Interface/Type gets a copy of every `lsp_*` CALLS edge into the type's
+ * same-named member, strategy `lsp_ts_impl_dispatch`, never from a production
+ * caller onto a test-file implementation, never over an existing CALLS edge. */
+int cbm_delta_ts_impl_dispatch(cbm_store_t *store, const char *project) {
+    sqlite3 *db = cbm_store_get_db(store);
+    if (!db) {
+        return CBM_NOT_FOUND;
+    }
+    static const char drop_sql[] =
+        "DELETE FROM edges WHERE project = ?1 AND type = 'CALLS'"
+        " AND instr(properties, '\"strategy\":\"lsp_ts_impl_dispatch\"') > 0";
+    static const char draw_sql[] =
+        "INSERT OR IGNORE INTO edges (project, source_id, target_id, type, properties)"
+        " SELECT ?1, c.source_id, impl.id, 'CALLS',"
+        "   substr(c.properties, 1, instr(c.properties, '\"strategy\":\"') + 11)"
+        "   || 'lsp_ts_impl_dispatch'"
+        "   || substr(c.properties, instr(c.properties, '\"strategy\":\"') + 12 +"
+        "        instr(substr(c.properties, instr(c.properties, '\"strategy\":\"') + 12), '\"') - "
+        "1)"
+        " FROM edges l"
+        " JOIN nodes impl ON impl.id = l.source_id AND impl.label = 'Function'"
+        " JOIN nodes owner ON owner.id = l.target_id AND owner.label IN ('Interface', 'Type')"
+        "   AND (owner.file_path GLOB '*.ts' OR owner.file_path GLOB '*.tsx'"
+        "        OR owner.file_path GLOB '*.mts' OR owner.file_path GLOB '*.cts')"
+        " JOIN edges dm ON dm.project = ?1 AND dm.source_id = owner.id AND dm.type = "
+        "'DEFINES_METHOD'"
+        " JOIN nodes mem ON mem.id = dm.target_id AND mem.name = impl.name"
+        " JOIN edges c ON c.project = ?1 AND c.target_id = mem.id AND c.type = 'CALLS'"
+        "   AND c.source_id <> impl.id"
+        "   AND substr(c.properties, instr(c.properties, '\"strategy\":\"') + 12, 4) = 'lsp_'"
+        "   AND instr(c.properties, '\"strategy\":\"') > 0"
+        " JOIN nodes caller ON caller.id = c.source_id"
+        " WHERE l.project = ?1 AND l.type IN ('IMPLEMENTS', 'INHERITS')"
+        "   AND NOT (instr(impl.properties, '\"is_test\":true') > 0"
+        "            AND instr(caller.properties, '\"is_test\":true') = 0)"
+        " ORDER BY c.id";
+    const char *steps[] = {drop_sql, draw_sql};
+    for (int s = 0; s < 2; s++) {
+        sqlite3_stmt *stmt = NULL;
+        if (sqlite3_prepare_v2(db, steps[s], CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK) {
+            return CBM_NOT_FOUND;
+        }
+        sqlite3_bind_text(stmt, 1, project, CBM_NOT_FOUND, SQLITE_TRANSIENT);
+        int rc = sqlite3_step(stmt);
+        sqlite3_finalize(stmt);
+        if (rc != SQLITE_DONE) {
+            return CBM_NOT_FOUND;
+        }
+    }
     return 0;
 }

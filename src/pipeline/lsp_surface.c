@@ -850,6 +850,8 @@ static char *surface_file_to_json(const CBMFileResult *result, CBMLanguage langu
         add_str_or_null(doc, o, "tq", d->trait_qn);
         yyjson_mut_obj_add_bool(doc, o, "ir", d->is_rust_impl_relation);
         yyjson_mut_obj_add_bool(doc, o, "ab", d->is_abstract);
+        yyjson_mut_obj_add_bool(doc, o, "op", d->ts_opaque_value);
+        add_str_or_null(doc, o, "on", d->ts_opaque_names);
         add_str_array_or_null(doc, o, "dec", d->decorators, -1);
         add_str_or_null(doc, o, "al", d->alias_target);
         add_str_or_null(doc, o, "sk", d->supertype_kinds);
@@ -1268,6 +1270,8 @@ int cbm_lsp_surface_defs_from_json(CBMArena *arena, const char *defs_json, CBMLS
         d->trait_qn = arena_str_or_null(arena, yyjson_obj_get(o, "tq"));
         d->is_rust_impl_relation = yyjson_get_bool(yyjson_obj_get(o, "ir"));
         d->is_abstract = yyjson_get_bool(yyjson_obj_get(o, "ab"));
+        d->ts_opaque_value = yyjson_get_bool(yyjson_obj_get(o, "op")); /* absent = false */
+        d->ts_opaque_names = arena_str_or_null(arena, yyjson_obj_get(o, "on"));
         int dec_count = 0;
         d->decorators = arena_str_array(arena, yyjson_obj_get(o, "dec"), true, &dec_count);
         d->alias_target = arena_str_or_null(arena, yyjson_obj_get(o, "al"));

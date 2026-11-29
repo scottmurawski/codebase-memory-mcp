@@ -710,17 +710,865 @@ static int create_import_edges_for_file(cbm_pipeline_ctx_t *ctx, const CBMFileRe
             const cbm_gbuf_node_t *target = cbm_pipeline_resolve_import_node(
                 ctx, rel, file_qn, language, imp, namespace_map, scala_index);
             if (target && target->id != source_node->id) {
-                char esc_ln[CBM_SZ_128];
-                cbm_json_escape(esc_ln, sizeof(esc_ln), imp->local_name ? imp->local_name : "");
-                char imp_props[CBM_SZ_256];
-                snprintf(imp_props, sizeof(imp_props), "{\"local_name\":\"%s\"}", esc_ln);
+                char imp_props[CBM_SZ_512];
+                cbm_pipeline_import_edge_props(imp, imp_props, sizeof(imp_props));
                 cbm_gbuf_insert_edge(ctx->gbuf, source_node->id, target->id, "IMPORTS", imp_props);
                 count++;
             }
         }
+        cbm_pipeline_ts_record_exports(ctx->gbuf, source_node, result, rel);
     }
     free(file_qn);
     return count;
+}
+
+/* A JS/TS file's explicitly exported names that are not declarations of
+ * their own name -- every named re-export (`export { X } from`, followable
+ * or not) and every local `export { x as X }` / destructured export -- as a
+ * "ts_exports" array on its File node. An explicit export shadows a
+ * same-named `export * from`, and the re-export walk can only honour that
+ * when it knows the name was exported at all: a re-export of a package or
+ * an unindexed file draws no IMPORTS edge. Stored on the node so the
+ * incremental route's File proxies carry it too (cbm_delta_preseed). */
+void cbm_pipeline_ts_record_exports(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *file_node,
+                                    const CBMFileResult *result, const char *rel) {
+    CBMLanguage lang = cbm_language_for_filename(rel);
+    if (!gbuf || !file_node || !result ||
+        (lang != CBM_LANG_TYPESCRIPT && lang != CBM_LANG_TSX && lang != CBM_LANG_JAVASCRIPT)) {
+        return;
+    }
+    const char *base = file_node->properties_json ? file_node->properties_json : "{}";
+    size_t base_len = strlen(base);
+    if (base_len < 2 || base[base_len - 1] != '}' || strstr(base, "\"ts_exports\":") ||
+        strstr(base, "\"ts_default\":") || strstr(base, "\"ts_object_refs\":")) {
+        return;
+    }
+    const char *dflt = result->imports.es_default_export;
+    size_t cap = base_len + CBM_SZ_64 + (dflt ? 2 * strlen(dflt) + 16 : 0);
+    for (int i = 0; i < result->imports.count; i++) {
+        const char *n = result->imports.items[i].local_name;
+        cap += n ? 2 * strlen(n) + 4 : 0;
+    }
+    for (int i = 0; i < result->imports.es_export_count; i++) {
+        const char *n = result->imports.es_export_names[i];
+        const char *l =
+            result->imports.es_export_locals ? result->imports.es_export_locals[i] : NULL;
+        cap += n ? 4 * strlen(n) + 8 : 0;
+        cap += l ? 2 * strlen(l) + 4 : 0;
+    }
+    for (int i = 0; result->imports.es_object_refs && i < result->imports.es_object_ref_count * 3;
+         i++) {
+        const char *n = result->imports.es_object_refs[i];
+        cap += n ? 2 * strlen(n) + 4 : 0;
+    }
+    cap += 2 * CBM_SZ_32; /* the "ts_export_locals" and "ts_object_refs" keys */
+    char *out = (char *)cbm_alloc(CBM_MEM_CLASS_OTHER, cap);
+    if (!out) {
+        return;
+    }
+    memcpy(out, base, base_len - 1);
+    size_t k = base_len - 1;
+    int written = 0;
+    int total = result->imports.count + result->imports.es_export_count;
+    for (int i = 0; i < total; i++) {
+        const char *n = NULL;
+        if (i < result->imports.count) {
+            const CBMImport *imp = &result->imports.items[i];
+            n = imp->reexport && imp->local_name && strcmp(imp->local_name, "*") != 0
+                    ? imp->local_name
+                    : NULL;
+        } else {
+            n = result->imports.es_export_names[i - result->imports.count];
+        }
+        if (!n || !n[0]) {
+            continue;
+        }
+        char esc[CBM_SZ_256];
+        cbm_json_escape(esc, sizeof(esc), n);
+        int w = snprintf(out + k, cap - k, "%s\"%s\"",
+                         written ? "," : (base_len > 2 ? ",\"ts_exports\":[" : "\"ts_exports\":["),
+                         esc);
+        if (w < 0 || (size_t)w >= cap - k) {
+            cbm_free(CBM_MEM_CLASS_OTHER, out);
+            return;
+        }
+        k += (size_t)w;
+        written++;
+    }
+    if (written > 0) {
+        if (k + 1 >= cap) {
+            cbm_free(CBM_MEM_CLASS_OTHER, out);
+            return;
+        }
+        out[k++] = ']';
+    }
+    /* "ts_export_locals": [exported, local, ...] pairs for each local rename
+     * `export { local as exported }`, so the walk reaches the declaration the
+     * exported name stands for (ts_reexport_local_of). */
+    int pairs = 0;
+    for (int i = 0; result->imports.es_export_locals && i < result->imports.es_export_count; i++) {
+        const char *n = result->imports.es_export_names[i];
+        const char *l = result->imports.es_export_locals[i];
+        if (!n || !n[0] || !l || !l[0]) {
+            continue;
+        }
+        char esc_n[CBM_SZ_256];
+        char esc_l[CBM_SZ_256];
+        cbm_json_escape(esc_n, sizeof(esc_n), n);
+        cbm_json_escape(esc_l, sizeof(esc_l), l);
+        int w = snprintf(out + k, cap - k, "%s\"%s\",\"%s\"",
+                         pairs ? ","
+                               : (written || base_len > 2 ? ",\"ts_export_locals\":["
+                                                          : "\"ts_export_locals\":["),
+                         esc_n, esc_l);
+        if (w < 0 || (size_t)w >= cap - k) {
+            cbm_free(CBM_MEM_CLASS_OTHER, out);
+            return;
+        }
+        k += (size_t)w;
+        pairs++;
+    }
+    if (pairs > 0) {
+        if (k + 1 >= cap) {
+            cbm_free(CBM_MEM_CLASS_OTHER, out);
+            return;
+        }
+        out[k++] = ']';
+        written++;
+    }
+    /* "ts_object_refs": [holder, key, fn, ...] for each top-level
+     * `const holder = { key: fn }` (es_object_refs, cbm.h), so `holder.key()`
+     * reaches fn (cbm_pipeline_ts_object_ref_call). */
+    int refs = 0;
+    for (int i = 0; result->imports.es_object_refs && i < result->imports.es_object_ref_count;
+         i++) {
+        const char *const *t = &result->imports.es_object_refs[(size_t)i * 3];
+        if (!t[0] || !t[1] || !t[2]) {
+            continue;
+        }
+        char esc_h[CBM_SZ_256];
+        char esc_k[CBM_SZ_256];
+        char esc_f[CBM_SZ_256];
+        cbm_json_escape(esc_h, sizeof(esc_h), t[0]);
+        cbm_json_escape(esc_k, sizeof(esc_k), t[1]);
+        cbm_json_escape(esc_f, sizeof(esc_f), t[2]);
+        int w = snprintf(
+            out + k, cap - k, "%s\"%s\",\"%s\",\"%s\"",
+            refs ? ","
+                 : (written || base_len > 2 ? ",\"ts_object_refs\":[" : "\"ts_object_refs\":["),
+            esc_h, esc_k, esc_f);
+        if (w < 0 || (size_t)w >= cap - k) {
+            cbm_free(CBM_MEM_CLASS_OTHER, out);
+            return;
+        }
+        k += (size_t)w;
+        refs++;
+    }
+    if (refs > 0) {
+        if (k + 1 >= cap) {
+            cbm_free(CBM_MEM_CLASS_OTHER, out);
+            return;
+        }
+        out[k++] = ']';
+        written++;
+    }
+    /* "ts_default": the declaration `export default` names, so a default
+     * import and `export { default as Y } from` can reach it (ts_reexport_walk,
+     * cbm_pipeline_ts_import_definer). */
+    if (dflt && dflt[0]) {
+        char esc[CBM_SZ_256];
+        cbm_json_escape(esc, sizeof(esc), dflt);
+        int w = snprintf(out + k, cap - k, "%s\"ts_default\":\"%s\"",
+                         written || base_len > 2 ? "," : "", esc);
+        if (w < 0 || (size_t)w >= cap - k) {
+            cbm_free(CBM_MEM_CLASS_OTHER, out);
+            return;
+        }
+        k += (size_t)w;
+        written++;
+    }
+    if (written > 0 && k + 2 <= cap) {
+        out[k++] = '}';
+        out[k] = '\0';
+        cbm_gbuf_node_set_properties_json((cbm_gbuf_node_t *)file_node, out);
+    }
+    cbm_free(CBM_MEM_CLASS_OTHER, out);
+}
+
+/* The declaration `file` default-exports ("ts_default", see above), copied
+ * into `out`; false when it has none. */
+static bool ts_file_default_export(const cbm_gbuf_node_t *file, char *out, size_t size) {
+    const char *p =
+        file && file->properties_json ? strstr(file->properties_json, "\"ts_default\":\"") : NULL;
+    if (!p) {
+        return false;
+    }
+    p += sizeof("\"ts_default\":\"") - 1;
+    const char *end = strchr(p, '"');
+    if (!end || end == p || (size_t)(end - p) >= size) {
+        return false;
+    }
+    memcpy(out, p, (size_t)(end - p));
+    out[end - p] = '\0';
+    return true;
+}
+
+/* True when `file`'s "ts_exports" names `name` (see above). */
+static bool ts_reexport_file_exports(const cbm_gbuf_node_t *file, const char *name) {
+    const char *p =
+        file->properties_json ? strstr(file->properties_json, "\"ts_exports\":[") : NULL;
+    if (!p) {
+        return false;
+    }
+    p += sizeof("\"ts_exports\":[") - 1;
+    size_t nl = strlen(name);
+    while (*p == '"') {
+        const char *end = strchr(p + 1, '"');
+        if (!end) {
+            return false;
+        }
+        if ((size_t)(end - p - 1) == nl && strncmp(p + 1, name, nl) == 0) {
+            return true;
+        }
+        p = end + 1;
+        if (*p != ',') {
+            return false;
+        }
+        p++;
+    }
+    return false;
+}
+
+/* The local name `file` exports as `name` through `export { local as name }`
+ * ("ts_export_locals", see above), copied into `out`; false when none. */
+static bool ts_reexport_local_of(const cbm_gbuf_node_t *file, const char *name, char *out,
+                                 size_t size) {
+    const char *p = file && file->properties_json
+                        ? strstr(file->properties_json, "\"ts_export_locals\":[")
+                        : NULL;
+    if (!p) {
+        return false;
+    }
+    p += sizeof("\"ts_export_locals\":[") - 1;
+    size_t nl = strlen(name);
+    while (*p == '"') {
+        const char *end = strchr(p + 1, '"');
+        if (!end || end[1] != ',' || end[2] != '"') {
+            return false;
+        }
+        const char *lp = end + 3;
+        const char *lend = strchr(lp, '"');
+        if (!lend) {
+            return false;
+        }
+        if ((size_t)(end - p - 1) == nl && strncmp(p + 1, name, nl) == 0) {
+            if (lend == lp || (size_t)(lend - lp) >= size) {
+                return false;
+            }
+            memcpy(out, lp, (size_t)(lend - lp));
+            out[lend - lp] = '\0';
+            return true;
+        }
+        p = lend + 1;
+        if (*p != ',') {
+            return false;
+        }
+        p++;
+    }
+    return false;
+}
+
+void cbm_pipeline_import_edge_props(const CBMImport *imp, char *buf, size_t size) {
+    char esc_ln[CBM_SZ_128];
+    cbm_json_escape(esc_ln, sizeof(esc_ln), imp->local_name ? imp->local_name : "");
+    if (imp->reexport && imp->member) {
+        char esc_member[CBM_SZ_128];
+        cbm_json_escape(esc_member, sizeof(esc_member), imp->member);
+        snprintf(buf, size, "{\"local_name\":\"%s\",\"reexport\":\"%s\"}", esc_ln, esc_member);
+    } else {
+        snprintf(buf, size, "{\"local_name\":\"%s\"}", esc_ln);
+    }
+}
+
+/* ── ES re-export chains ─────────────────────────────────────────────
+ *
+ * `import { X } from './barrel'` where barrel only re-exports X
+ * (`export { X } from './x'`, `export { Y as X } from './x'`,
+ * `export * from './x'`) names a module that does not define X, so every
+ * resolver that appends X to the import's module QN finds nothing. These
+ * follow the barrel's re-export IMPORTS edges to the module that defines X. */
+
+enum { TS_REEXPORT_MAX_DEPTH = 8, TS_REEXPORT_MAX_SEEN = 32 };
+
+/* The value of `"key":"..."` in an edge's properties, copied into out. */
+static bool ts_reexport_prop(const char *props, const char *key, char *out, size_t size) {
+    if (!props) {
+        return false;
+    }
+    char needle[CBM_SZ_64];
+    snprintf(needle, sizeof(needle), "\"%s\":\"", key);
+    const char *start = strstr(props, needle);
+    if (!start) {
+        return false;
+    }
+    start += strlen(needle);
+    const char *end = strchr(start, '"');
+    if (!end || end <= start || (size_t)(end - start) >= size) {
+        return false;
+    }
+    memcpy(out, start, (size_t)(end - start));
+    out[end - start] = '\0';
+    return true;
+}
+
+/* The barrel file's own node: the module's file, or a folder's index file. */
+static const cbm_gbuf_node_t *ts_reexport_file_node(const cbm_gbuf_t *gbuf, const char *project,
+                                                    const cbm_gbuf_node_t *module) {
+    if (!module->file_path || !module->label) {
+        return NULL;
+    }
+    if (strcmp(module->label, "Module") == 0) {
+        return cbm_pipeline_find_by_computed_qn(gbuf, project, module->file_path, "__file__");
+    }
+    if (strcmp(module->label, "Folder") != 0) {
+        return NULL;
+    }
+    /* The same list as reach_landing_file (pass_pkgmap.c): the two walks must
+     * agree on which file is a folder's barrel. */
+    static const char *const index_names[] = {"index.ts", "index.tsx", "index.mts", "index.cts",
+                                              "index.js", "index.jsx", "index.mjs", "index.cjs"};
+    for (size_t i = 0; i < sizeof(index_names) / sizeof(index_names[0]); i++) {
+        char rel[CBM_SZ_1K];
+        snprintf(rel, sizeof(rel), "%s/%s", module->file_path, index_names[i]);
+        const cbm_gbuf_node_t *n = cbm_pipeline_find_by_computed_qn(gbuf, project, rel, "__file__");
+        if (n) {
+            return n;
+        }
+    }
+    return NULL;
+}
+
+/* True when the module defines `name` itself (a node `<module>.<name>`). */
+static bool ts_reexport_defines(const cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *module,
+                                const char *name) {
+    char qn[CBM_SZ_1K];
+    int n = snprintf(qn, sizeof(qn), "%s.%s", module->qualified_name, name);
+    if (n < 0 || (size_t)n >= sizeof(qn)) {
+        return false;
+    }
+    const cbm_gbuf_node_t *def = cbm_gbuf_find_by_qn(gbuf, qn);
+    return def && def->label && strcmp(def->label, "Module") != 0 &&
+           strcmp(def->label, "Folder") != 0 && strcmp(def->label, "File") != 0;
+}
+
+typedef struct {
+    const cbm_gbuf_node_t *module;
+    char name[CBM_SZ_256];
+    int hits;
+    const cbm_gbuf_node_t *seen[TS_REEXPORT_MAX_SEEN];
+    int seen_count;
+} ts_reexport_walk_t;
+
+static void ts_reexport_walk(const cbm_gbuf_t *gbuf, const char *project,
+                             const cbm_gbuf_node_t *module, const char *name, int depth,
+                             ts_reexport_walk_t *w) {
+    if (!module || !module->qualified_name || depth > TS_REEXPORT_MAX_DEPTH || w->hits > 1) {
+        return;
+    }
+    for (int i = 0; i < w->seen_count; i++) {
+        if (w->seen[i] == module) {
+            return; /* a cycle, or a module two branches reach: counted once */
+        }
+    }
+    if (w->seen_count >= TS_REEXPORT_MAX_SEEN) {
+        w->hits = 2; /* too wide to be sure: undecided, never a guess */
+        return;
+    }
+    w->seen[w->seen_count++] = module;
+    /* `export * as ns from './x'` (a named re-export whose member is `*`): ns IS
+     * module x, never a name to look up inside it. Reached only through such an
+     * entry; cbm_pipeline_ts_reexport_target refuses `*` as the name asked for. */
+    if (strcmp(name, "*") == 0) {
+        w->hits++;
+        w->module = module;
+        snprintf(w->name, sizeof(w->name), "*");
+        return;
+    }
+    /* `export { default as Y } from './x'`: the name to find at x is the
+     * declaration x default-exports. An anonymous default (none recorded)
+     * cannot be followed: undecided-by-absence, as before. */
+    char dflt[CBM_SZ_256];
+    bool from_default = false;
+    if (strcmp(name, "default") == 0) {
+        if (!ts_file_default_export(ts_reexport_file_node(gbuf, project, module), dflt,
+                                    sizeof(dflt))) {
+            return;
+        }
+        name = dflt;
+        from_default = true;
+    }
+    if (ts_reexport_defines(gbuf, module, name)) {
+        w->hits++; /* `seen` keeps a module from being counted twice */
+        w->module = module;
+        snprintf(w->name, sizeof(w->name), "%s", name);
+        return;
+    }
+    if (from_default) {
+        /* A default export names a LOCAL binding: a declaration here (found
+         * just above) or an import binding (`import X ...; export default X`),
+         * which the walk does not follow. Re-exports, named or `export *`,
+         * create no local binding, so a hit through them would be a name
+         * coincidence and a wrong link: nothing is linked. */
+        return;
+    }
+    const cbm_gbuf_node_t *file = ts_reexport_file_node(gbuf, project, module);
+    if (!file) {
+        return;
+    }
+    /* `export { deleteCourt as delete }` with no `from`: `delete` is the module's
+     * own declaration `deleteCourt`. A local name that is not declared here (an
+     * import binding passed on under a new name) is not followed: the explicit
+     * export below still shadows every `export *`, undecided as before. */
+    char renamed_from[CBM_SZ_256];
+    if (ts_reexport_local_of(file, name, renamed_from, sizeof(renamed_from)) &&
+        ts_reexport_defines(gbuf, module, renamed_from)) {
+        w->hits++;
+        w->module = module;
+        snprintf(w->name, sizeof(w->name), "%s", renamed_from);
+        return;
+    }
+    const cbm_gbuf_edge_t **edges = NULL;
+    int count = 0;
+    if (cbm_gbuf_find_edges_by_source_type(gbuf, file->id, "IMPORTS", &edges, &count) != 0) {
+        return;
+    }
+    /* A named re-export of `name` decides it; `export *` is consulted only
+     * when no named one exists, as in TypeScript. */
+    bool named = false;
+    for (int pass = 0; pass < 2 && !named; pass++) {
+        if (pass == 1 && ts_reexport_file_exports(file, name)) {
+            /* exported explicitly, but by nothing the walk can follow (a
+             * package, an unindexed file, a local rename): it shadows every
+             * `export *`, so no star definer may answer -- undecided */
+            w->hits = 2;
+            return;
+        }
+        for (int i = 0; i < count; i++) {
+            char local[CBM_SZ_256];
+            char member[CBM_SZ_256];
+            if (!ts_reexport_prop(edges[i]->properties_json, "reexport", member, sizeof(member)) ||
+                !ts_reexport_prop(edges[i]->properties_json, "local_name", local, sizeof(local))) {
+                continue;
+            }
+            bool star = strcmp(local, "*") == 0;
+            if (pass == 0 && !star && strcmp(local, name) == 0) {
+                named = true;
+                ts_reexport_walk(gbuf, project, cbm_gbuf_find_by_id(gbuf, edges[i]->target_id),
+                                 member, depth + 1, w);
+            } else if (pass == 1 && star) {
+                ts_reexport_walk(gbuf, project, cbm_gbuf_find_by_id(gbuf, edges[i]->target_id),
+                                 name, depth + 1, w);
+            }
+        }
+    }
+}
+
+const cbm_gbuf_node_t *cbm_pipeline_ts_reexport_target(const cbm_gbuf_t *gbuf, const char *project,
+                                                       const cbm_gbuf_node_t *module,
+                                                       const char *name, char *out_name,
+                                                       size_t out_size) {
+    if (!gbuf || !module || !name || !name[0] || strcmp(name, "*") == 0) {
+        return NULL;
+    }
+    ts_reexport_walk_t w = {0};
+    ts_reexport_walk(gbuf, project, module, name, 0, &w);
+    if (w.hits != 1 || !w.module) {
+        return NULL;
+    }
+    if (out_name) {
+        snprintf(out_name, out_size, "%s", w.name);
+    }
+    return w.module;
+}
+
+/* An import may bind the definition itself only when it is callable: a
+ * Function or a Class. An object (`export default CONFIG`, a Variable) keeps
+ * the module binding, because a member call on it (`CONFIG.isOn()`) resolves
+ * through the held-function name `module.CONFIG.isOn`, which a Variable value
+ * would turn into `module.CONFIG.CONFIG.isOn`. */
+static bool ts_binds_definition(const cbm_gbuf_node_t *def) {
+    return def && def->qualified_name && def->label &&
+           (strcmp(def->label, "Function") == 0 || strcmp(def->label, "Class") == 0);
+}
+
+const cbm_gbuf_node_t *cbm_pipeline_ts_import_definer(const cbm_gbuf_t *gbuf, const char *project,
+                                                      CBMLanguage lang, const CBMFileResult *result,
+                                                      const char *local,
+                                                      const cbm_gbuf_node_t *target) {
+    if (!target || !local || !result ||
+        (lang != CBM_LANG_TYPESCRIPT && lang != CBM_LANG_TSX && lang != CBM_LANG_JAVASCRIPT)) {
+        return target;
+    }
+    /* The one import binding `local` at runtime: a named import
+     * (`import { member as local } from`) or a default import, handled first.
+     * A namespace import keeps the module. Records that bind no name (a re-export,
+     * the path record `export * from './x'` leaves) are skipped by the shared rule
+     * (cbm_import_binds_runtime_name), so a barrel that default-imports and
+     * star-re-exports one module still binds its own import. A TS `import type`
+     * record is not flagged and still counts here (the rule's type-only flag is set
+     * for Python `if TYPE_CHECKING:` only). */
+    const CBMImport *imp = NULL;
+    for (int i = 0; i < result->imports.count; i++) {
+        const CBMImport *it = &result->imports.items[i];
+        if (!cbm_import_binds_runtime_name(it) || !it->local_name ||
+            strcmp(it->local_name, local) != 0) {
+            continue;
+        }
+        if (imp) {
+            return target; /* bound twice: leave it to the resolvers' own rules */
+        }
+        imp = it;
+    }
+    if (imp && imp->is_default && target->qualified_name) {
+        /* `import Y from './x'`: Y is the declaration x default-exports. The
+         * definition itself is the binding, as for a renamed import below. */
+        char dflt[CBM_SZ_256];
+        if (!ts_file_default_export(ts_reexport_file_node(gbuf, project, target), dflt,
+                                    sizeof(dflt))) {
+            return target;
+        }
+        char dqn[CBM_SZ_1K];
+        int dn = snprintf(dqn, sizeof(dqn), "%s.%s", target->qualified_name, dflt);
+        const cbm_gbuf_node_t *def =
+            dn > 0 && (size_t)dn < sizeof(dqn) ? cbm_gbuf_find_by_qn(gbuf, dqn) : NULL;
+        return ts_binds_definition(def) ? def : target;
+    }
+    if (!imp || imp->is_default || !imp->member || !target->qualified_name) {
+        return target;
+    }
+    const char *member = imp->member;
+    bool renamed = strcmp(member, local) != 0;
+    if (!renamed && ts_reexport_defines(gbuf, target, member)) {
+        return target;
+    }
+    char name[CBM_SZ_256];
+    const cbm_gbuf_node_t *definer =
+        cbm_pipeline_ts_reexport_target(gbuf, project, target, member, name, sizeof(name));
+    if (!definer || !definer->qualified_name) {
+        return target;
+    }
+    if (strcmp(name, "*") == 0 || (!renamed && strcmp(name, member) == 0)) {
+        /* `*`: `import { ns } from './barrel'` of `export * as ns from './x'` binds
+         * module x itself, so `ns.fn()` is x's own `fn`. */
+        return definer;
+    }
+    /* `import { A as B }`, or a barrel that renames on the way
+     * (`export { A as B } from`): every resolver appends the LOCAL name B to
+     * a module QN, which names nothing. The definition itself (`name` at the
+     * definer) is the binding: the registry's import_map takes a symbol value
+     * as a direct hit, and the TS resolver accepts an import value that is
+     * already a registered symbol. */
+    char qn[CBM_SZ_1K];
+    int n = snprintf(qn, sizeof(qn), "%s.%s", definer->qualified_name, name);
+    const cbm_gbuf_node_t *def =
+        n > 0 && (size_t)n < sizeof(qn) ? cbm_gbuf_find_by_qn(gbuf, qn) : NULL;
+    /* An alias Variable binds too when the local spelling differs from its own
+     * name (`import { calc as ui }` of `export const calc = tryCalc`, marked
+     * "ts_alias" by the extractor): the module plus `ui` names nothing, so
+     * `ui()` linked nowhere. Never an object holder (`export const tx = { ... }`),
+     * whose member calls resolve through the module binding (`module.tx.key`). */
+    if (def && def->label && strcmp(def->label, "Variable") == 0 && def->qualified_name &&
+        def->properties_json && strstr(def->properties_json, "\"ts_alias\":\"") &&
+        strcmp(name, local) != 0) {
+        return def;
+    }
+    return ts_binds_definition(def) ? def : target;
+}
+
+/* The plain dotted path `head.a.b` (head an import binding to a module, each
+ * inner segment a namespace re-export): the module that defines its last
+ * segment, with that definition's name in `out_name`. NULL when the path is not
+ * such a path, or its last segment is itself a namespace. */
+static const cbm_gbuf_node_t *ts_module_path_walk(const cbm_gbuf_t *gbuf, const char *project,
+                                                  const char *callee, const char **imp_keys,
+                                                  const char **imp_vals, int imp_count,
+                                                  char *out_name, size_t out_size) {
+    const char *dot = strchr(callee, '.');
+    if (!dot || dot == callee) {
+        return NULL;
+    }
+    /* The head is an import binding to a MODULE (a namespace import, or a named
+     * import of `export * as`); bound twice to different values is ambiguous. */
+    size_t head_len = (size_t)(dot - callee);
+    const char *val = NULL;
+    for (int i = 0; i < imp_count; i++) {
+        if (!imp_keys[i] || !imp_vals[i] || strlen(imp_keys[i]) != head_len ||
+            strncmp(imp_keys[i], callee, head_len) != 0) {
+            continue;
+        }
+        if (val && strcmp(val, imp_vals[i]) != 0) {
+            return NULL;
+        }
+        val = imp_vals[i];
+    }
+    const cbm_gbuf_node_t *module = val ? cbm_gbuf_find_by_qn(gbuf, val) : NULL;
+    if (!module || !module->label ||
+        (strcmp(module->label, "Module") != 0 && strcmp(module->label, "Folder") != 0)) {
+        return NULL;
+    }
+    /* Each inner segment must be a namespace re-export (a module); the last must
+     * be a callable the walk decides exactly. A dotted name that is not a plain
+     * path (`a.b().c`, `a[0].b`) is left to the other resolvers. */
+    const char *seg = dot + 1;
+    while (seg[0]) {
+        const char *end = strchr(seg, '.');
+        size_t len = end ? (size_t)(end - seg) : strlen(seg);
+        char part[CBM_SZ_256];
+        if (len == 0 || len >= sizeof(part) || strcspn(seg, "()[]<> ") < len) {
+            return NULL;
+        }
+        memcpy(part, seg, len);
+        part[len] = '\0';
+        char name[CBM_SZ_256];
+        const cbm_gbuf_node_t *definer =
+            cbm_pipeline_ts_reexport_target(gbuf, project, module, part, name, sizeof(name));
+        if (!definer || !definer->qualified_name) {
+            return NULL;
+        }
+        bool is_namespace = strcmp(name, "*") == 0;
+        if (end) {
+            if (!is_namespace) {
+                return NULL;
+            }
+            module = definer;
+            seg = end + 1;
+            continue;
+        }
+        if (is_namespace) {
+            return NULL;
+        }
+        snprintf(out_name, out_size, "%s", name);
+        return definer;
+    }
+    return NULL;
+}
+
+const cbm_gbuf_node_t *cbm_pipeline_ts_module_path_target(const cbm_gbuf_t *gbuf,
+                                                          const char *project, CBMLanguage lang,
+                                                          const char *callee, const char **imp_keys,
+                                                          const char **imp_vals, int imp_count) {
+    if (!gbuf || !callee ||
+        (lang != CBM_LANG_TYPESCRIPT && lang != CBM_LANG_TSX && lang != CBM_LANG_JAVASCRIPT)) {
+        return NULL;
+    }
+    char name[CBM_SZ_256];
+    const cbm_gbuf_node_t *definer = ts_module_path_walk(gbuf, project, callee, imp_keys, imp_vals,
+                                                         imp_count, name, sizeof(name));
+    if (!definer || !definer->qualified_name) {
+        return NULL;
+    }
+    char qn[CBM_SZ_1K];
+    int n = snprintf(qn, sizeof(qn), "%s.%s", definer->qualified_name, name);
+    const cbm_gbuf_node_t *def =
+        n > 0 && (size_t)n < sizeof(qn) ? cbm_gbuf_find_by_qn(gbuf, qn) : NULL;
+    return ts_binds_definition(def) ? def : NULL;
+}
+
+/* One JSON string at p ("..."), unescaped text only: start and length. Returns
+ * the byte after it, or NULL. The recorded names carry no quote or backslash
+ * (push_es_object_ref), so no escape needs reading. */
+static const char *ts_json_plain_str(const char *p, const char **s, size_t *len) {
+    if (*p != '"') {
+        return NULL;
+    }
+    const char *e = strchr(p + 1, '"');
+    if (!e) {
+        return NULL;
+    }
+    *s = p + 1;
+    *len = (size_t)(e - p - 1);
+    return e + 1;
+}
+
+/* The function `file` records for `holder.key` ("ts_object_refs",
+ * cbm_pipeline_ts_record_exports), copied into `out`; the LAST matching
+ * triple, as a later duplicate key wins. False when none. */
+static bool ts_object_ref_of(const cbm_gbuf_node_t *file, const char *holder, const char *key,
+                             char *out, size_t size) {
+    const char *p = file && file->properties_json
+                        ? strstr(file->properties_json, "\"ts_object_refs\":[")
+                        : NULL;
+    if (!p) {
+        return false;
+    }
+    p += sizeof("\"ts_object_refs\":[") - 1;
+    size_t hl = strlen(holder);
+    size_t kl = strlen(key);
+    bool found = false;
+    while (*p == '"') {
+        const char *h;
+        const char *k;
+        const char *f;
+        size_t hn;
+        size_t kn;
+        size_t fn;
+        p = ts_json_plain_str(p, &h, &hn);
+        if (!p || *p != ',') {
+            return found;
+        }
+        p = ts_json_plain_str(p + 1, &k, &kn);
+        if (!p || *p != ',') {
+            return found;
+        }
+        p = ts_json_plain_str(p + 1, &f, &fn);
+        if (!p) {
+            return found;
+        }
+        if (hn == hl && kn == kl && strncmp(h, holder, hl) == 0 && strncmp(k, key, kl) == 0 &&
+            fn > 0 && fn < size) {
+            memcpy(out, f, fn);
+            out[fn] = '\0';
+            found = true;
+        }
+        if (*p != ',') {
+            break;
+        }
+        p++;
+    }
+    return found;
+}
+
+const cbm_gbuf_node_t *cbm_pipeline_ts_object_ref_call(const cbm_gbuf_t *gbuf, const char *project,
+                                                       CBMLanguage lang, const char *module_qn,
+                                                       const char *callee,
+                                                       const CBMImportArray *imports,
+                                                       const char **imp_keys, const char **imp_vals,
+                                                       int imp_count, const char *lsp_qn) {
+    if (!gbuf || !callee ||
+        (lang != CBM_LANG_TYPESCRIPT && lang != CBM_LANG_TSX && lang != CBM_LANG_JAVASCRIPT)) {
+        return NULL;
+    }
+    const char *last = strrchr(callee, '.');
+    if (!last || last == callee || !last[1]) {
+        return NULL;
+    }
+    const char *key = last + 1;
+    size_t plen = (size_t)(last - callee);
+    char prefix[CBM_SZ_512];
+    if (plen >= sizeof(prefix) || strcspn(callee, "()[]<> ?!") < strlen(callee)) {
+        return NULL; /* only a plain path: `a.b().c`, `a?.b` are left to the resolvers */
+    }
+    memcpy(prefix, callee, plen);
+    prefix[plen] = '\0';
+    /* The module that declares the holder, and the holder's name there. */
+    const cbm_gbuf_node_t *mod = NULL;
+    char holder[CBM_SZ_256];
+    if (strchr(prefix, '.')) {
+        /* `dal.tx.k()`: through namespace re-exports to the module declaring tx */
+        mod = ts_module_path_walk(gbuf, project, prefix, imp_keys, imp_vals, imp_count, holder,
+                                  sizeof(holder));
+    } else {
+        const char *val = NULL;
+        for (int i = 0; i < imp_count; i++) {
+            if (!imp_keys[i] || !imp_vals[i] || strcmp(imp_keys[i], prefix) != 0) {
+                continue;
+            }
+            if (val && strcmp(val, imp_vals[i]) != 0) {
+                return NULL;
+            }
+            val = imp_vals[i];
+        }
+        if (val) {
+            /* `import { tx } from`, renamed or through a barrel: the one record
+             * binding it names the export; the walk finds its declaration. A
+             * namespace or default import is not an object literal's binding. */
+            const CBMImport *imp = NULL;
+            for (int i = 0; imports && i < imports->count; i++) {
+                const CBMImport *it = &imports->items[i];
+                if (!cbm_import_binds_runtime_name(it) || !it->local_name ||
+                    strcmp(it->local_name, prefix) != 0) {
+                    continue;
+                }
+                if (imp) {
+                    return NULL;
+                }
+                imp = it;
+            }
+            const cbm_gbuf_node_t *m = cbm_gbuf_find_by_qn(gbuf, val);
+            if (!imp || imp->is_namespace || imp->is_default || !imp->member || !m || !m->label ||
+                (strcmp(m->label, "Module") != 0 && strcmp(m->label, "Folder") != 0)) {
+                return NULL;
+            }
+            mod = cbm_pipeline_ts_reexport_target(gbuf, project, m, imp->member, holder,
+                                                  sizeof(holder));
+            if (mod && strcmp(holder, "*") == 0) {
+                return NULL;
+            }
+        } else if (module_qn) {
+            /* the module's own `const tx = {...}` */
+            mod = cbm_gbuf_find_by_qn(gbuf, module_qn);
+            snprintf(holder, sizeof(holder), "%s", prefix);
+        }
+    }
+    if (!mod || !mod->qualified_name || !mod->label || strcmp(mod->label, "Module") != 0) {
+        return NULL;
+    }
+    char qn[CBM_SZ_1K];
+    int n = snprintf(qn, sizeof(qn), "%s.%s", mod->qualified_name, holder);
+    const cbm_gbuf_node_t *var =
+        n > 0 && (size_t)n < sizeof(qn) ? cbm_gbuf_find_by_qn(gbuf, qn) : NULL;
+    if (!var || !var->label || strcmp(var->label, "Variable") != 0) {
+        return NULL;
+    }
+    char fn[CBM_SZ_256];
+    if (!ts_object_ref_of(ts_reexport_file_node(gbuf, project, mod), holder, key, fn, sizeof(fn))) {
+        return NULL;
+    }
+    n = snprintf(qn, sizeof(qn), "%s.%s", mod->qualified_name, fn);
+    const cbm_gbuf_node_t *target =
+        n > 0 && (size_t)n < sizeof(qn) ? cbm_gbuf_find_by_qn(gbuf, qn) : NULL;
+    if (!target || !target->label || strcmp(target->label, "Function") != 0) {
+        return NULL; /* an import binding, a class, a value: not followed */
+    }
+    /* The LSP's own answer stands, unless it is the module's same-named
+     * function `<module>.<key>` (the name guess this replaces), or
+     * `<module>.<holder>.<key>`: the member of a same-named interface (`interface
+     * Money` beside `const Money = { format: formatMoney }`), which the value
+     * shadows at a call. A key recorded here holds a function by name, so no
+     * inline function of the literal carries that QN. */
+    if (lsp_qn && strcmp(lsp_qn, target->qualified_name) != 0) {
+        n = snprintf(qn, sizeof(qn), "%s.%s", mod->qualified_name, key);
+        bool name_guess = n > 0 && (size_t)n < sizeof(qn) && strcmp(lsp_qn, qn) == 0;
+        n = snprintf(qn, sizeof(qn), "%s.%s.%s", mod->qualified_name, holder, key);
+        bool companion_sig = n > 0 && (size_t)n < sizeof(qn) && strcmp(lsp_qn, qn) == 0;
+        if (!name_guess && !companion_sig) {
+            return NULL;
+        }
+    }
+    return target;
+}
+
+const cbm_gbuf_node_t *cbm_pipeline_ts_dynamic_import_target(const cbm_gbuf_t *gbuf,
+                                                             const char *project, CBMLanguage lang,
+                                                             const char *module_member) {
+    const char *dot = module_member ? strrchr(module_member, '.') : NULL;
+    if (!dot || dot == module_member || !dot[1]) {
+        return NULL;
+    }
+    /* The module binding is exactly what a namespace import gives the walk
+     * above: one binding `m` to that module, and the call `m.fn`. */
+    char mqn[CBM_SZ_1K];
+    char callee[CBM_SZ_256];
+    size_t mlen = (size_t)(dot - module_member);
+    int cn = snprintf(callee, sizeof(callee), "m.%s", dot + 1);
+    if (mlen >= sizeof(mqn) || cn < 0 || (size_t)cn >= sizeof(callee)) {
+        return NULL;
+    }
+    memcpy(mqn, module_member, mlen);
+    mqn[mlen] = '\0';
+    const char *keys[1] = {"m"};
+    const char *vals[1] = {mqn};
+    return cbm_pipeline_ts_module_path_target(gbuf, project, lang, callee, keys, vals, 1);
 }
 
 static bool objectscript_export_append_strings(CBMArena *arena, const char ***dst,

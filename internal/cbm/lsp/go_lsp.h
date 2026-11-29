@@ -110,6 +110,14 @@ typedef struct {
     /* Callable identity (#2061): signature suffix of this def's graph QN;
      * qualified_name stays the base QN. NULL = none (always, until enabled). */
     const char *sig;
+    /* JS/TS Variable only: its value is opaque (extractor prop "ts_opaque"; what
+     * counts: extract_defs.c ts_value_is_opaque), never an object literal whose
+     * members are named after the module. An importer's `x.info()` is then never
+     * the module's own `info()` (ts_lsp.c ts_note_module_variable; index v59). */
+    bool ts_opaque_value;
+    /* The other names the file exports that Variable under, "|" between
+     * (`export { x as y }`, `export default x`; index v64). */
+    const char *ts_opaque_names;
     /* Go only (#2033): raw aliased type text of `type A = B` ("B"), qualified
      * by the registrar against def_module_qn like return_types. NULL = not an
      * identity alias. */

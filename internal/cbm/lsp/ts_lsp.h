@@ -33,16 +33,25 @@ typedef struct {
     const char **import_local_names;
     const char **import_module_qns;
     int import_count;
+    // Locals bound by `import * as x`: the whole module, never one of its exports
+    // (ts_collect_namespace_imports). Parallel to nothing; length namespace_import_count.
+    const char **namespace_import_locals;
+    int namespace_import_count;
+    // `import B from`: the default-import locals (ts_collect_default_imports), whose
+    // local name says nothing about what the module calls it. Length
+    // default_import_count.
+    const char **default_import_locals;
+    int default_import_count;
     int import_capacity;     // rows the two arrays hold (ts_lsp_add_import)
     CBMNameRows import_rows; // import_local_names by name, rows in table order
 
     // Renamed named imports (`import { foo as bar }`): local binding -> the name
-    // the module exports. Parallel arrays of length import_alias_count; a
+    // the module exports. Parallel arrays of length renamed_import_count; a
     // binding absent here is exported under its local name.
-    const char **import_alias_locals;
-    const char **import_alias_exports;
-    int import_alias_count;
-    size_t import_alias_capacity;
+    const char **renamed_import_locals;
+    const char **renamed_import_exports;
+    int renamed_import_count;
+    size_t renamed_import_capacity;
 
     // File / surrounding context.
     const char *module_qn;          // QN of this file's module
@@ -76,6 +85,17 @@ typedef struct {
     // first completed eval; see TsEvalMemo in ts_lsp.c). Kills the exponential
     // re-evaluation of shared subexpressions under overload resolution.
     struct TsEvalMemo *eval_memo;
+    // Function keys of this file's object literals, built on first use.
+    struct TsLiteralKeys *literal_keys;
+    // Function literal node.id -> the function type its declaration gives it.
+    struct TsEvalMemo *context_fns;
+    // Names this file assigns after declaring them, the names it declares at module level
+    // and the names its imports bind, built on first use.
+    struct TsNameSet *assigned_names;
+    struct TsGenericDecls *generic_decls;
+    bool keep_bare_names; // reading a type another file wrote: its bare names are global
+    struct TsNameSet *module_names;
+    struct TsNameSet *imported_names;
 } TSLSPContext;
 
 /* The imports with this local name, in table order (lsp_name_rows.h). */

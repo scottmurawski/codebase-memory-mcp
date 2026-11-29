@@ -355,6 +355,114 @@ TEST(private_file_lock_shared_and_exclusive_matrix) {
     PASS();
 }
 
+/* A retained handle is open but holds no lock: a writer gets in, the probe
+ * reports the writer as contention, and a probe that found the file free lets
+ * go of it again before returning. */
+TEST(private_file_lock_retained_probe_sees_contention_without_holding) {
+    private_lock_fixture_t fixture;
+    bool started = private_lock_fixture_start(&fixture);
+    cbm_private_file_lock_t *observer = NULL;
+    cbm_private_file_lock_t *writer = NULL;
+    cbm_private_file_lock_t *held = NULL;
+    cbm_private_file_lock_status_t acquired = CBM_PRIVATE_FILE_LOCK_IO;
+    cbm_private_file_lock_status_t retained = CBM_PRIVATE_FILE_LOCK_IO;
+    cbm_private_file_lock_status_t writer_while_retained = CBM_PRIVATE_FILE_LOCK_IO;
+    cbm_private_file_lock_status_t probe_while_written = CBM_PRIVATE_FILE_LOCK_IO;
+    cbm_private_file_lock_status_t probe_when_free = CBM_PRIVATE_FILE_LOCK_IO;
+    cbm_private_file_lock_status_t writer_after_probe = CBM_PRIVATE_FILE_LOCK_IO;
+    cbm_private_file_lock_status_t retained_again = CBM_PRIVATE_FILE_LOCK_IO;
+    cbm_private_file_lock_status_t probe_on_held_lock = CBM_PRIVATE_FILE_LOCK_IO;
+    cbm_private_file_lock_status_t observer_release = CBM_PRIVATE_FILE_LOCK_IO;
+    if (started) {
+        acquired = cbm_private_file_lock_try_acquire(fixture.directory, "retained.lock",
+                                                     CBM_PRIVATE_FILE_LOCK_SH, &observer);
+        retained = observer ? cbm_private_file_lock_unlock_retain(observer)
+                            : CBM_PRIVATE_FILE_LOCK_IO;
+        writer_while_retained = cbm_private_file_lock_try_acquire(
+            fixture.directory, "retained.lock", CBM_PRIVATE_FILE_LOCK_EX, &writer);
+        probe_while_written = observer ? cbm_private_file_lock_probe_retained(observer)
+                                       : CBM_PRIVATE_FILE_LOCK_IO;
+        if (writer) {
+            (void)cbm_private_file_lock_release(&writer);
+        }
+        probe_when_free = observer ? cbm_private_file_lock_probe_retained(observer)
+                                   : CBM_PRIVATE_FILE_LOCK_IO;
+        writer_after_probe = cbm_private_file_lock_try_acquire(
+            fixture.directory, "retained.lock", CBM_PRIVATE_FILE_LOCK_EX, &writer);
+        if (writer) {
+            (void)cbm_private_file_lock_release(&writer);
+        }
+        retained_again = observer ? cbm_private_file_lock_unlock_retain(observer)
+                                  : CBM_PRIVATE_FILE_LOCK_IO;
+        if (cbm_private_file_lock_try_acquire(fixture.directory, "held.lock",
+                                              CBM_PRIVATE_FILE_LOCK_SH,
+                                              &held) == CBM_PRIVATE_FILE_LOCK_OK) {
+            probe_on_held_lock = cbm_private_file_lock_probe_retained(held);
+        }
+    }
+    if (held) {
+        (void)cbm_private_file_lock_release(&held);
+    }
+    if (writer) {
+        (void)cbm_private_file_lock_release(&writer);
+    }
+    if (observer) {
+        observer_release = cbm_private_file_lock_release(&observer);
+    }
+    private_lock_fixture_finish(&fixture);
+
+    ASSERT_TRUE(started);
+    ASSERT_EQ(acquired, CBM_PRIVATE_FILE_LOCK_OK);
+    ASSERT_EQ(retained, CBM_PRIVATE_FILE_LOCK_OK);
+    ASSERT_EQ(writer_while_retained, CBM_PRIVATE_FILE_LOCK_OK);
+    ASSERT_EQ(probe_while_written, CBM_PRIVATE_FILE_LOCK_BUSY);
+    ASSERT_EQ(probe_when_free, CBM_PRIVATE_FILE_LOCK_OK);
+    ASSERT_EQ(writer_after_probe, CBM_PRIVATE_FILE_LOCK_OK);
+    ASSERT_EQ(retained_again, CBM_PRIVATE_FILE_LOCK_OK);
+    ASSERT_EQ(probe_on_held_lock, CBM_PRIVATE_FILE_LOCK_UNSAFE);
+    ASSERT_EQ(observer_release, CBM_PRIVATE_FILE_LOCK_OK);
+    ASSERT_NULL(observer);
+    PASS();
+}
+
+/* POSIX: a retained file unlinked under the observer (an age-based /tmp
+ * cleaner) is never probed as free: the probe says UNSAFE, which makes the
+ * maintenance observer re-prove the path on that poll. Windows keeps the file
+ * linked while the handle is open (no FILE_SHARE_DELETE). */
+TEST(private_file_lock_retained_probe_refuses_unlinked_file) {
+#ifdef _WIN32
+    PASS();
+#else
+    private_lock_fixture_t fixture;
+    bool started = private_lock_fixture_start(&fixture);
+    cbm_private_file_lock_t *observer = NULL;
+    cbm_private_file_lock_status_t retained = CBM_PRIVATE_FILE_LOCK_IO;
+    cbm_private_file_lock_status_t probe_linked = CBM_PRIVATE_FILE_LOCK_IO;
+    cbm_private_file_lock_status_t probe_unlinked = CBM_PRIVATE_FILE_LOCK_IO;
+    bool unlinked = false;
+    char path[PRIVATE_LOCK_TEST_PATH_CAP];
+    if (started && cbm_private_file_lock_try_acquire(fixture.directory, "unlinked.lock",
+                                                     CBM_PRIVATE_FILE_LOCK_SH,
+                                                     &observer) == CBM_PRIVATE_FILE_LOCK_OK) {
+        retained = cbm_private_file_lock_unlock_retain(observer);
+        probe_linked = cbm_private_file_lock_probe_retained(observer);
+        unlinked = private_lock_path(path, &fixture, "unlinked.lock") && unlink(path) == 0;
+        probe_unlinked = cbm_private_file_lock_probe_retained(observer);
+    }
+    if (observer) {
+        (void)cbm_private_file_lock_release(&observer);
+    }
+    private_lock_fixture_finish(&fixture);
+
+    ASSERT_TRUE(started);
+    ASSERT_EQ(retained, CBM_PRIVATE_FILE_LOCK_OK);
+    ASSERT_EQ(probe_linked, CBM_PRIVATE_FILE_LOCK_OK);
+    ASSERT_TRUE(unlinked);
+    ASSERT_EQ(probe_unlinked, CBM_PRIVATE_FILE_LOCK_UNSAFE);
+    PASS();
+#endif
+}
+
 TEST(private_file_lock_unlock_failure_retains_retryable_lock) {
     private_lock_fixture_t fixture;
     bool started = private_lock_fixture_start(&fixture);
@@ -963,6 +1071,8 @@ TEST(private_file_lock_fork_child_cannot_unlock_or_retain_parent_lock) {
 
 SUITE(private_file_lock) {
     RUN_TEST(private_file_lock_shared_and_exclusive_matrix);
+    RUN_TEST(private_file_lock_retained_probe_sees_contention_without_holding);
+    RUN_TEST(private_file_lock_retained_probe_refuses_unlinked_file);
     RUN_TEST(private_file_lock_payload_requires_exclusive_write_and_survives_reopen);
     RUN_TEST(private_file_lock_unlock_failure_retains_retryable_lock);
     RUN_TEST(private_file_lock_close_failure_retries_without_duplicate_unlock);

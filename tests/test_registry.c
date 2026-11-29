@@ -2337,6 +2337,111 @@ TEST(import_binding_suppress_drops_only_weak_contradicted_calls) {
     PASS();
 }
 
+/* JS/TS name-binding guard: only matches made by spelling alone are droppable. */
+// mutation-checked 2026-10-17: dropped qualified_suffix from cbm_name_guess_strategy -> the qualified_suffix assert red
+TEST(name_guess_strategy_is_spelling_only) {
+    ASSERT_TRUE(cbm_name_guess_strategy("unique_name"));
+    ASSERT_TRUE(cbm_name_guess_strategy("suffix_match"));
+    ASSERT_TRUE(cbm_name_guess_strategy("qualified_suffix"));
+    ASSERT_TRUE(cbm_name_guess_strategy("field_type_hint"));
+    ASSERT_FALSE(cbm_name_guess_strategy("import_map"));
+    ASSERT_FALSE(cbm_name_guess_strategy("import_map_suffix"));
+    ASSERT_FALSE(cbm_name_guess_strategy("same_module"));
+    ASSERT_FALSE(cbm_name_guess_strategy("lsp_ts_import"));
+    ASSERT_FALSE(cbm_name_guess_strategy(NULL));
+    ASSERT_FALSE(cbm_name_guess_strategy(""));
+    PASS();
+}
+
+/* JS/TS: when does a file's binding of the callee's root rule a target out?
+ * gbuf NULL = no IMPORTS edge materialized, so every import is a package. */
+// mutation-checked 2026-10-17: dropped the no-import check -> the script-file (no imports) assert red
+// mutation-checked 2026-10-22: in-tree check -> false: workspace-name assert red, #1355 rc 4
+TEST(js_ts_binding_excludes_package_global_and_local_names) {
+    CBMImport items[] = {
+        {.local_name = "NotFoundException", .module_path = "@nestjs/common",
+         .member = "NotFoundException"},
+        {.local_name = "validate", .module_path = "class-validator", .member = "validate"},
+    };
+    CBMImportArray imps = {.items = items, .count = 2, .cap = 2};
+    const char *mod = "proj.src.api.consumer";
+    const char *ts = "src/api/consumer.ts";
+    /* A package import binds the name: a project class of that name is excluded. */
+    ASSERT_TRUE(cbm_js_ts_binding_excludes_target(
+        CBM_LANG_TYPESCRIPT, &imps, "NotFoundException",
+        "proj.src.common.exceptions.NotFoundException", mod, NULL, "proj", ts, NULL));
+    /* Not imported at all: a global (`describe`, `console.log`) or a local. */
+    ASSERT_TRUE(cbm_js_ts_binding_excludes_target(CBM_LANG_TYPESCRIPT, &imps, "describe",
+                                                  "proj.src.rates.ClubRatesService.describe",
+                                                  mod, NULL, "proj", ts, NULL));
+    ASSERT_TRUE(cbm_js_ts_binding_excludes_target(CBM_LANG_TSX, &imps, "console.log",
+                                                  "proj.cli.lib.console.log", mod, NULL, "proj",
+                                                  ts, NULL));
+    /* This module's own declaration is never excluded. */
+    ASSERT_FALSE(cbm_js_ts_binding_excludes_target(CBM_LANG_TYPESCRIPT, &imps, "helper",
+                                                   "proj.src.api.consumer.helper", mod, NULL,
+                                                   "proj", ts, NULL));
+    ASSERT_FALSE(cbm_js_ts_binding_excludes_target(CBM_LANG_TYPESCRIPT, &imps, "Local.make",
+                                                   "proj.src.api.consumer.Local.make", mod, NULL,
+                                                   "proj", ts, NULL));
+    /* A sibling module whose name extends this one's is still another module. */
+    ASSERT_TRUE(cbm_js_ts_binding_excludes_target(CBM_LANG_TYPESCRIPT, &imps, "describe",
+                                                  "proj.src.api.consumer2.describe", mod, NULL,
+                                                  "proj", ts, NULL));
+    /* this/super roots are member calls on the class, not bindings. */
+    ASSERT_FALSE(cbm_js_ts_binding_excludes_target(CBM_LANG_TYPESCRIPT, &imps, "this.load",
+                                                   "proj.src.base.Base.load", mod, NULL, "proj",
+                                                   ts, NULL));
+    ASSERT_FALSE(cbm_js_ts_binding_excludes_target(CBM_LANG_TYPESCRIPT, &imps, "super.load",
+                                                   "proj.src.base.Base.load", mod, NULL, "proj",
+                                                   ts, NULL));
+    /* A script (no import): its free names are other scripts' globals. */
+    CBMImportArray none = {.items = NULL, .count = 0, .cap = 0};
+    ASSERT_FALSE(cbm_js_ts_binding_excludes_target(CBM_LANG_JAVASCRIPT, &none, "helper",
+                                                   "proj.lib.util.helper", mod, NULL, "proj",
+                                                   ts, NULL));
+    /* A dynamic `import()` record does not make a script a module. */
+    // mutation-checked 2026-10-29: gate counts dynamic import() records again -> red, the dynamic-only script excludes helper
+    CBMImport dyn_items[] = {{.local_name = "import(./lazy)", .module_path = "./lazy"}};
+    CBMImportArray dyn = {.items = dyn_items, .count = 1, .cap = 1};
+    ASSERT_FALSE(cbm_js_ts_binding_excludes_target(CBM_LANG_JAVASCRIPT, &dyn, "helper",
+                                                   "proj.lib.util.helper", mod, NULL, "proj",
+                                                   ts, NULL));
+    /* Other languages are never judged here. */
+    ASSERT_FALSE(cbm_js_ts_binding_excludes_target(CBM_LANG_PYTHON, &imps, "describe",
+                                                   "proj.src.rates.ClubRatesService.describe",
+                                                   mod, NULL, "proj", ts, NULL));
+    /* #1355: an import that materialized nothing is still in-tree when its
+     * specifier is relative or names a workspace sibling the tree declares;
+     * only a package the tree does not claim excludes. */
+    CBMImport ws_items[] = {
+        {.local_name = "wsEq", .module_path = "@fixture/lib", .member = "wsEq"},
+        {.local_name = "deep", .module_path = "@fixture/lib/sub", .member = "deep"},
+        {.local_name = "rel", .module_path = "./missing", .member = "rel"},
+        {.local_name = "wsSpec", .module_path = "vitest", .member = "wsSpec"},
+    };
+    CBMImportArray ws = {.items = ws_items, .count = 4, .cap = 4};
+    CBMHashTable *pkgs = cbm_ht_create(8);
+    ASSERT_NOT_NULL(pkgs);
+    cbm_ht_set(pkgs, "@fixture/lib", (void *)"qn");
+    ASSERT_FALSE(cbm_js_ts_binding_excludes_target(CBM_LANG_TYPESCRIPT, &ws, "wsEq",
+                                                   "proj.lib.wsEq", mod, NULL, "proj", ts, pkgs));
+    ASSERT_FALSE(cbm_js_ts_binding_excludes_target(CBM_LANG_TYPESCRIPT, &ws, "deep",
+                                                   "proj.lib.sub.deep", mod, NULL, "proj", ts,
+                                                   pkgs));
+    ASSERT_FALSE(cbm_js_ts_binding_excludes_target(CBM_LANG_TYPESCRIPT, &ws, "rel",
+                                                   "proj.src.api.missing.rel", mod, NULL, "proj",
+                                                   ts, NULL));
+    ASSERT_TRUE(cbm_js_ts_binding_excludes_target(CBM_LANG_TYPESCRIPT, &ws, "wsSpec",
+                                                  "proj.app.spec-helpers.wsSpec", mod, NULL,
+                                                  "proj", ts, pkgs));
+    /* Without the package map the bare workspace name reads as a package. */
+    ASSERT_TRUE(cbm_js_ts_binding_excludes_target(CBM_LANG_TYPESCRIPT, &ws, "wsEq",
+                                                  "proj.lib.wsEq", mod, NULL, "proj", ts, NULL));
+    cbm_ht_free(pkgs);
+    PASS();
+}
+
 /* #2127: when does a Python import binding contradict a resolved target? */
 TEST(python_import_binding_contradicts_only_foreign_chains) {
     CBMImport items[] = {
@@ -4009,6 +4114,8 @@ SUITE(registry) {
     RUN_TEST(local_binding_suppress_keeps_unshadowed_and_strong_strategies);
     RUN_TEST(import_binding_suppress_drops_only_weak_contradicted_calls);
     RUN_TEST(python_import_binding_contradicts_only_foreign_chains);
+    RUN_TEST(name_guess_strategy_is_spelling_only);
+    RUN_TEST(js_ts_binding_excludes_package_global_and_local_names);
     RUN_TEST(python_external_base_contradicts_django_shapes);
     RUN_TEST(weak_call_guards_share_one_drop_list);
     RUN_TEST(external_import_shadow_drops_package_bound_bare_call);

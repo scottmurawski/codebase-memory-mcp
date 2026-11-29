@@ -1938,14 +1938,13 @@ static int create_imports_edges(cbm_pipeline_ctx_t *ctx, const CBMFileResult *re
             const cbm_gbuf_node_t *target = cbm_pipeline_resolve_import_node(
                 ctx, rel, file_qn, language, imp, namespace_map, scala_index);
             if (target && target->id != source_node->id) {
-                char esc_ln[CBM_SZ_128];
-                cbm_json_escape(esc_ln, sizeof(esc_ln), imp->local_name ? imp->local_name : "");
-                char imp_props[CBM_SZ_256];
-                snprintf(imp_props, sizeof(imp_props), "{\"local_name\":\"%s\"}", esc_ln);
+                char imp_props[CBM_SZ_512];
+                cbm_pipeline_import_edge_props(imp, imp_props, sizeof(imp_props));
                 cbm_gbuf_insert_edge(ctx->gbuf, source_node->id, target->id, "IMPORTS", imp_props);
                 count++;
             }
         }
+        cbm_pipeline_ts_record_exports(ctx->gbuf, source_node, result, rel);
     }
     free(file_qn);
     return count;
@@ -3865,10 +3864,13 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
                                   memory_order_relaxed);
         _rc_t0 = extract_now_ns();
         const cbm_gbuf_node_t *lsp_target = NULL;
+        /* A TS/JS builtin target has no graph node and takes no name-only
+         * fallback. Mirrors pass_calls.c. */
+        bool ts_builtin = cbm_pipeline_lsp_builtin_target(lsp);
         /* Mirrors pass_calls.c: a Java call on a JDK/library type is never
          * bound to a project method found by name. */
         bool java_external = cbm_pipeline_java_external_target(lang, lsp);
-        if (lsp) {
+        if (lsp && !ts_builtin) {
             /* Canonicalise to the gbuf node's QN so res.qualified_name matches
              * the gbuf even when the cross-file fallback had to prefix the
              * project name. */
@@ -3887,6 +3889,21 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
                 res.confidence = (double)lsp->confidence;
                 res.candidate_count = 1;
                 ws->lsp_overrides++;
+            }
+        }
+        /* `tx.findMany()` on `const tx = { findMany: findManyTx }`: the function
+         * the key names, over the LSP's or the registry's same-named guess.
+         * MUST match pass_calls.c. */
+        if (!ts_builtin && !call->requires_lsp_resolution) {
+            const cbm_gbuf_node_t *held = cbm_pipeline_ts_object_ref_call(
+                rc->main_gbuf, rc->project_name, lang, module_qn, call->callee_name,
+                &result->imports, imp_keys, imp_vals, imp_count,
+                lsp_target ? lsp_target->qualified_name : NULL);
+            if (held && held->id != source_node->id) {
+                res = (cbm_resolution_t){.qualified_name = held->qualified_name,
+                                         .strategy = "ts_object_ref",
+                                         .confidence = 0.95,
+                                         .candidate_count = 1};
             }
         }
         /* #1085: fall back to the registry resolver whenever the LSP did not
@@ -3928,7 +3945,7 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
             scoped = cbm_pipeline_site_bind_call(&site, call, source_node);
         }
         if ((!res.qualified_name || !res.qualified_name[0]) && !call->requires_lsp_resolution &&
-            !rust_external && !php_vendor_call && !java_external && count == 0) {
+            !rust_external && !php_vendor_call && !java_external && !ts_builtin && count == 0) {
             if (scoped.verdict == CBM_SITE_PROVEN) {
                 res = scoped.res;
             } else {
@@ -3936,6 +3953,49 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
                 res = cbm_registry_resolve_call_scoped(
                     rc->registry, call->callee_name, module_qn, imp_keys, imp_vals, imp_count, lang,
                     call->enclosing_func_qn, cbm_pipeline_caller_is_test(source_node, rel, lang));
+                /* A barrel's re-exports (pass_calls.c), over an empty result or a
+                 * weak short-name guess, before the field-type hint and the veto
+                 * below. MUST match pass_calls.c. */
+                /* The resolver named the module member (pass_calls.c). */
+                const char *dyn_member =
+                    cbm_pipeline_ts_dynamic_module_member(&result->resolved_calls, call);
+                if (!res.qualified_name || !res.qualified_name[0] ||
+                    cbm_suppress_weak_member_match(true, true, res.strategy) ||
+                    /* `ns.name()` on `import * as ns` (pass_calls.c) */
+                    cbm_js_ts_namespace_suffix_pending(lang, &result->imports, call->callee_name,
+                                                       res.strategy) ||
+                    dyn_member) {
+                    /* The local binding over a static import (pass_calls.c). */
+                    const cbm_gbuf_node_t *via =
+                        dyn_member
+                            ? NULL
+                            : cbm_pipeline_ts_module_path_target(rc->main_gbuf, rc->project_name,
+                                                                 lang, call->callee_name, imp_keys,
+                                                                 imp_vals, imp_count);
+                    if (via) {
+                        res = (cbm_resolution_t){.qualified_name = via->qualified_name,
+                                                 .strategy = "import_map_reexport",
+                                                 .confidence = 0.95,
+                                                 .candidate_count = 1};
+                    }
+                    /* `m.fn()` on a dynamic import of a barrel (pass_calls.c). */
+                    const cbm_gbuf_node_t *dyn =
+                        via ? NULL
+                            : cbm_pipeline_ts_dynamic_import_target(rc->main_gbuf, rc->project_name,
+                                                                    lang, dyn_member);
+                    if (dyn) {
+                        res = (cbm_resolution_t){.qualified_name = dyn->qualified_name,
+                                                 .strategy = "dynamic_import_reexport",
+                                                 .confidence = 0.95,
+                                                 .candidate_count = 1};
+                    } else if (!via && dyn_member &&
+                               (!strchr(call->callee_name, '.') ||
+                                (res.strategy && strncmp(res.strategy, "import_map", 10) == 0))) {
+                        /* Never this file's own binding, or a shadowed static import
+                         * (pass_calls.c). */
+                        res = (cbm_resolution_t){0};
+                    }
+                }
             }
         }
         /* `p->open(fd)`: the registry does not split a callee on the arrow.
@@ -3957,6 +4017,20 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
         }
         atomic_fetch_add_explicit(&rc->time_ns_rc_resolve, extract_now_ns() - _rc_t0,
                                   memory_order_relaxed);
+
+        /* `<Page />` on a name out of `await import()` (pass_calls.c). */
+        if (call->requires_lsp_resolution && !lsp_target) {
+            const cbm_gbuf_node_t *tag = cbm_pipeline_ts_dynamic_import_target(
+                rc->main_gbuf, rc->project_name, lang,
+                cbm_pipeline_ts_dynamic_module_member(&result->resolved_calls, call));
+            if (tag && tag->id != source_node->id) {
+                res = (cbm_resolution_t){.qualified_name = tag->qualified_name,
+                                         .strategy = "dynamic_import_reexport",
+                                         .confidence = 0.95,
+                                         .candidate_count = 1};
+                lsp_target = tag;
+            }
+        }
 
         /* A synthetic semantic candidate is an invocation only when the LSP
          * resolved it to a concrete graph node. Never let registry, field-name,
@@ -4054,11 +4128,47 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
             (lang == CBM_LANG_PHP && cbm_suppress_weak_member_match(true, true, res.strategy) &&
              cbm_pipeline_lsp_index_php_receiver_unindexed(&lsp_index, &result->resolved_calls,
                                                            call, rc->registry)) ||
+            /* JS/TS twin -- see pass_calls.c; MUST stay identical to the gate there. */
+            cbm_pipeline_ts_receiver_type_unindexed(lang, &result->resolved_calls, call,
+                                                    res.strategy, rc->registry) ||
+            /* Parameter / runtime-global call -- see pass_calls.c; MUST stay identical
+             * to the gate there. */
+            cbm_pipeline_ts_not_module_decl(lang, &result->resolved_calls, call, res.strategy) ||
+            /* Unknown call's result -- see pass_calls.c; MUST stay identical to the
+             * gate there. */
+            cbm_pipeline_ts_opaque_receiver(lang, &result->resolved_calls, call, res.strategy) ||
+            /* JS/TS name-binding suppression — see pass_calls.c; MUST stay
+             * identical to the gate there. */
+            (cbm_name_guess_strategy(res.strategy) &&
+             cbm_js_ts_binding_excludes_target(lang, &result->imports, call->callee_name,
+                                               res.qualified_name, module_qn, rc->main_gbuf,
+                                               rc->project_name, rel, cbm_pipeline_get_pkgmap())) ||
+            /* Package-rooted member call -- see pass_calls.c; MUST stay
+             * identical to the gate there. */
+            cbm_js_ts_package_root_excludes_same_module(lang, &result->imports, call->callee_name,
+                                                        res.strategy, rc->main_gbuf,
+                                                        rc->project_name, rel) ||
+            /* Bare call bound by an import -- see pass_calls.c; MUST stay
+             * identical to the gate there. */
+            cbm_js_ts_import_bound_excludes_same_module(lang, &result->imports, call->callee_name,
+                                                        res.strategy) ||
+            /* Named import's member call matched by suffix -- see pass_calls.c;
+             * MUST stay identical to the gate there. */
+            cbm_js_ts_named_import_suffix_mismatch(lang, &result->imports, call->callee_name,
+                                                   res.strategy, res.qualified_name,
+                                                   rc->main_gbuf) ||
+            /* Imported opaque value's member call -- see pass_calls.c; MUST stay
+             * identical to the gate there. */
+            cbm_js_ts_opaque_value_import_mismatch(lang, &result->imports, call->callee_name,
+                                                   res.strategy, res.qualified_name, rc->main_gbuf,
+                                                   rc->project_name) ||
             /* Same-module bound-receiver suppression (#1128) - see pass_calls.c;
-             * the language list is inside the helper, so the two cannot drift. */
-            cbm_suppress_same_module_bound_receiver(
-                lang, call->is_method, call->callee_name, res.qualified_name, res.strategy,
-                &result->imports, call->receiver_is_amd_dependency);
+             * the language list is inside the helper, so the two cannot drift. The
+             * augmented-global exemption MUST stay identical to the one there. */
+            (cbm_suppress_same_module_bound_receiver(
+                 lang, call->is_method, call->callee_name, res.qualified_name, res.strategy,
+                 &result->imports, call->receiver_is_amd_dependency) &&
+             !cbm_pipeline_ts_augmented_global(lang, &result->resolved_calls, call));
 
         /* Service-pattern HTTP/ASYNC client call (`requests.get(url)`): the
          * service signal lives in the callee_name. The registry can mis-resolve
@@ -4285,6 +4395,10 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
             }
             continue;
         }
+        /* S14 — see pass_calls.c; MUST stay identical to the gate there. */
+        drop_plain_call = drop_plain_call ||
+                          cbm_js_ts_call_shape_excludes_target(
+                              lang, call->callee_name, res.strategy, target_node, rc->main_gbuf);
         site_evidence->candidate_qn = target_node->qualified_name;
         _rc_t0 = extract_now_ns();
         site_evidence->calls_emitted |=
@@ -4627,6 +4741,13 @@ static void resolve_def_inherits(resolve_ctx_t *rc, resolve_worker_state_t *ws,
          * vendor class, never a same-named project class. Mirrors
          * pass_semantic.c. */
         if (cbm_pipeline_php_vendor_bound(php_vendor, def->base_classes[b])) {
+            continue;
+        }
+        /* A typed literal's package type is never a same-named project type.
+         * Mirrors pass_semantic.c. */
+        if (cbm_ts_literal_base_unbound(rc->registry, fs->lang, def->label, def->base_classes[b],
+                                        mq, ik, iv, ic, fs->imports, rc->main_gbuf,
+                                        rc->project_name, fs->rel)) {
             continue;
         }
         /* Same order as the sequential semantic pass: an earlier sibling of
@@ -5407,6 +5528,8 @@ int cbm_parallel_resolve(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files, 
     /* Explicit-language override detection (same serial full-graph tail the
      * sequential pipeline runs — the two venues must emit identical graphs). */
     total_lsp_overrides += cbm_pipeline_override_explicit(ctx);
+    int ts_dispatched =
+        cbm_pipeline_ts_impl_dispatch(ctx); /* after the overrides, as sequential does */
 
     if (atomic_load(ctx->cancelled)) {
         return CBM_NOT_FOUND;
@@ -5476,6 +5599,8 @@ int cbm_parallel_resolve(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files, 
     cbm_log_info("parallel.resolve.done", "calls", itoa_log(total_calls), "usages",
                  itoa_log(total_usages), "semantic", itoa_log(total_semantic + go_impl),
                  "lsp_overrides", itoa_log(total_lsp_overrides));
+    /* Own line: itoa_log has four TLS slots and the line above uses them all. */
+    cbm_log_info("parallel.resolve.ts_dispatch", "edges", itoa_log(ts_dispatched));
 
     /* Per-sub-phase breakdown so we stop guessing about hot paths.
      * Numbers are summed across workers (total CPU-ms, not wall-time).

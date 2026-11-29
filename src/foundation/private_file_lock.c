@@ -540,6 +540,65 @@ cbm_private_file_lock_status_t cbm_private_file_lock_touch(cbm_private_file_lock
     return status;
 }
 
+static bool private_retained_owned(const cbm_private_file_lock_t *lock) {
+    return lock->fd >= 0 && lock->owner_pid == getpid() && private_lock_is_tracked(lock);
+}
+
+cbm_private_file_lock_status_t cbm_private_file_lock_unlock_retain(cbm_private_file_lock_t *lock) {
+    if (!lock) {
+        return CBM_PRIVATE_FILE_LOCK_UNSAFE;
+    }
+    if (!cbm_private_file_lock_fork_guard_enter()) {
+        return CBM_PRIVATE_FILE_LOCK_IO;
+    }
+    cbm_private_file_lock_status_t status = CBM_PRIVATE_FILE_LOCK_UNSAFE;
+    if (private_retained_owned(lock)) {
+        if (lock->unlocked) {
+            status = CBM_PRIVATE_FILE_LOCK_OK;
+        } else if (private_release_unlock(lock) == 0) {
+            lock->unlocked = true;
+            status = CBM_PRIVATE_FILE_LOCK_OK;
+        } else {
+            status = CBM_PRIVATE_FILE_LOCK_IO;
+        }
+    }
+    cbm_private_file_lock_fork_guard_leave();
+    return status;
+}
+
+cbm_private_file_lock_status_t cbm_private_file_lock_probe_retained(cbm_private_file_lock_t *lock) {
+    if (!lock) {
+        return CBM_PRIVATE_FILE_LOCK_UNSAFE;
+    }
+    if (!cbm_private_file_lock_fork_guard_enter()) {
+        return CBM_PRIVATE_FILE_LOCK_IO;
+    }
+    cbm_private_file_lock_status_t status = CBM_PRIVATE_FILE_LOCK_UNSAFE;
+    /* An unlinked file (an age-based /tmp cleaner) is not the path any more:
+     * UNSAFE makes the observer re-prove it now rather than at its interval.
+     * One fstat on the held descriptor; no path is opened. */
+    struct stat held;
+    if (private_retained_owned(lock) && lock->unlocked && fstat(lock->fd, &held) == 0 &&
+        held.st_nlink > 0) {
+        int operation = lock->mode == CBM_PRIVATE_FILE_LOCK_SH ? LOCK_SH : LOCK_EX;
+        if (private_flock_set(lock->fd, operation | LOCK_NB) != 0) {
+            status = errno == EWOULDBLOCK || errno == EAGAIN ? CBM_PRIVATE_FILE_LOCK_BUSY
+                                                             : CBM_PRIVATE_FILE_LOCK_IO;
+        } else {
+            lock->unlocked = false;
+            if (private_release_unlock(lock) == 0) {
+                lock->unlocked = true;
+                status = CBM_PRIVATE_FILE_LOCK_OK;
+            } else {
+                /* Still held: release() retries the unlock before closing. */
+                status = CBM_PRIVATE_FILE_LOCK_IO;
+            }
+        }
+    }
+    cbm_private_file_lock_fork_guard_leave();
+    return status;
+}
+
 cbm_private_file_lock_status_t cbm_private_file_lock_release(cbm_private_file_lock_t **lock_io) {
     if (!lock_io || !*lock_io) {
         return CBM_PRIVATE_FILE_LOCK_IO;
@@ -1546,6 +1605,54 @@ static bool private_win_release_close(cbm_private_file_lock_t *lock) {
         return false;
     }
     return CloseHandle(lock->handle) != 0;
+}
+
+cbm_private_file_lock_status_t cbm_private_file_lock_unlock_retain(cbm_private_file_lock_t *lock) {
+    if (!lock || lock->handle == INVALID_HANDLE_VALUE) {
+        return CBM_PRIVATE_FILE_LOCK_UNSAFE;
+    }
+    if (!cbm_private_file_lock_fork_guard_enter()) {
+        return CBM_PRIVATE_FILE_LOCK_IO;
+    }
+    cbm_private_file_lock_status_t status = CBM_PRIVATE_FILE_LOCK_OK;
+    if (!lock->unlocked) {
+        if (private_win_release_unlock(lock)) {
+            lock->unlocked = true;
+        } else {
+            status = CBM_PRIVATE_FILE_LOCK_IO;
+        }
+    }
+    cbm_private_file_lock_fork_guard_leave();
+    return status;
+}
+
+cbm_private_file_lock_status_t cbm_private_file_lock_probe_retained(cbm_private_file_lock_t *lock) {
+    if (!lock || lock->handle == INVALID_HANDLE_VALUE || !lock->unlocked) {
+        return CBM_PRIVATE_FILE_LOCK_UNSAFE;
+    }
+    if (!cbm_private_file_lock_fork_guard_enter()) {
+        return CBM_PRIVATE_FILE_LOCK_IO;
+    }
+    DWORD flags = LOCKFILE_FAIL_IMMEDIATELY;
+    if (lock->mode == CBM_PRIVATE_FILE_LOCK_EX) {
+        flags |= LOCKFILE_EXCLUSIVE_LOCK;
+    }
+    cbm_private_file_lock_status_t status;
+    if (!LockFileEx(lock->handle, flags, 0, 1, 0, &lock->range)) {
+        status = GetLastError() == ERROR_LOCK_VIOLATION ? CBM_PRIVATE_FILE_LOCK_BUSY
+                                                        : CBM_PRIVATE_FILE_LOCK_IO;
+    } else {
+        lock->unlocked = false;
+        if (private_win_release_unlock(lock)) {
+            lock->unlocked = true;
+            status = CBM_PRIVATE_FILE_LOCK_OK;
+        } else {
+            /* Still held: release() retries the unlock before closing. */
+            status = CBM_PRIVATE_FILE_LOCK_IO;
+        }
+    }
+    cbm_private_file_lock_fork_guard_leave();
+    return status;
 }
 
 cbm_private_file_lock_status_t cbm_private_file_lock_release(cbm_private_file_lock_t **lock_io) {

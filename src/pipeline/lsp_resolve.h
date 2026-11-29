@@ -361,6 +361,16 @@ static inline bool cbm_pipeline_lsp_external_receiver(const CBMResolvedCall *res
            strcmp(resolved->strategy, "php_external_receiver") == 0;
 }
 
+/* A TS/JS row the resolver bound to a builtin it registered itself
+ * (`console.log`, `items.map`), strategy lsp_ts_stdlib. The call leaves the
+ * project, so it has no graph target: its bare QN must not be retried with the
+ * project prefix (a root-level console.ts would then own every console.log),
+ * and no name-only fallback may bind it to a same-named project symbol (a
+ * cli/lib/console.ts matched by qualified_suffix). Both callers skip both. */
+static inline bool cbm_pipeline_lsp_builtin_target(const CBMResolvedCall *resolved) {
+    return resolved && resolved->strategy && strcmp(resolved->strategy, "lsp_ts_stdlib") == 0;
+}
+
 /* The service-pattern name of a call: its callee text, or, when that names no
  * service and the LSP proved the receiver a vendor class, the vendor method
  * (`GuzzleClient::get` -> `GuzzleHttp.Client.get`). The extractor names a
@@ -413,6 +423,35 @@ static inline bool cbm_pipeline_invocation_leaf_matches(const CBMResolvedCall *r
     /* Indirect resolvers retain the textual source leaf in reason. */
     return cbm_pipeline_invocation_reason_join_strategy(resolved->strategy) && resolved->reason &&
            call_leaf && strcmp(cbm_lsp_bare_segment(resolved->reason), call_leaf) == 0;
+}
+
+/* The sub-floor `lsp_ts_dynamic_module_member` row the TS resolver leaves for
+ * `m.fn()` on `const m = await import('./x')` when x does not define fn itself,
+ * and for a name out of that module (`const { default: Page } = ...`, `new Svc()`,
+ * `<Page />`) (ts_lsp.c): "<module_qn>.fn". Joined on the exact call occurrence
+ * only, and never on the name, which a destructure may rename: one function often
+ * rebinds `m` to a different module per branch, so a name-only join could hand one
+ * call another call's module. NULL when there is none. */
+static inline const char *cbm_pipeline_ts_dynamic_module_member(const CBMResolvedCallArray *arr,
+                                                                const CBMCall *call) {
+    if (!arr || !call || !call->enclosing_func_qn || !call->callee_name) {
+        return NULL;
+    }
+    const char *found = NULL;
+    for (int i = 0; i < arr->count; i++) {
+        const CBMResolvedCall *rc = &arr->items[i];
+        if (rc->kind != CBM_RESOLVED_INVOCATION || !rc->caller_qn || !rc->callee_qn ||
+            !rc->strategy || strcmp(rc->strategy, "lsp_ts_dynamic_module_member") != 0 ||
+            strcmp(rc->caller_qn, call->enclosing_func_qn) != 0 ||
+            cbm_pipeline_invocation_site_rank(rc, call) != 2) {
+            continue;
+        }
+        if (found && strcmp(found, rc->callee_qn) != 0) {
+            return NULL;
+        }
+        found = rc->callee_qn;
+    }
+    return found;
 }
 
 /* #606: a sub-floor `php_method_typed_unindexed` row still proves the receiver
@@ -472,6 +511,154 @@ static inline bool cbm_pipeline_php_receiver_type_unindexed(const CBMResolvedCal
         const CBMResolvedCall *rc = &arr->items[i];
         if (cbm_pipeline_php_unindexed_row(rc) && cbm_pipeline_php_unindexed_row_is_for(rc, call)) {
             return cbm_pipeline_php_unindexed_row_verdict(rc, registry);
+        }
+    }
+    return false;
+}
+
+/* #606, for the TS twin: a sub-floor `<row_strategy>` row still proves the
+ * receiver is not a project class, so a weak short-name fallback must not bind
+ * it. A project class with the same simple name keeps the fallback, since the
+ * LSP does not follow every cross-file type. */
+static inline bool cbm_pipeline_receiver_type_unindexed(const CBMResolvedCallArray *arr,
+                                                        const CBMCall *call,
+                                                        const cbm_registry_t *registry,
+                                                        const char *row_strategy) {
+    if (!arr || !call || !call->enclosing_func_qn || !call->callee_name) {
+        return false;
+    }
+    for (int i = 0; i < arr->count; i++) {
+        const CBMResolvedCall *rc = &arr->items[i];
+        if (rc->kind != CBM_RESOLVED_INVOCATION || !rc->caller_qn || !rc->callee_qn ||
+            !rc->strategy || strcmp(rc->strategy, row_strategy) != 0 ||
+            strcmp(rc->caller_qn, call->enclosing_func_qn) != 0) {
+            continue;
+        }
+        int site_rank = cbm_pipeline_invocation_site_rank(rc, call);
+        if (site_rank == 0 || !cbm_pipeline_invocation_leaf_matches(rc, call, site_rank)) {
+            continue;
+        }
+        const char *method_dot = strrchr(rc->callee_qn, '.');
+        if (!method_dot || method_dot == rc->callee_qn) {
+            continue;
+        }
+        char class_qn[CBM_SZ_512];
+        size_t class_len = (size_t)(method_dot - rc->callee_qn);
+        if (class_len >= sizeof(class_qn)) {
+            continue;
+        }
+        memcpy(class_qn, rc->callee_qn, class_len);
+        class_qn[class_len] = '\0';
+        return !cbm_registry_has_type_named(registry, cbm_lsp_bare_segment(class_qn));
+    }
+    return false;
+}
+
+/* S18: the TS twin. `client.start()` on `const client = new ApplicationInsights()`
+ * (a package class) or `seen.has(k)` on a `Map`: the resolver knows the receiver's
+ * type and that the project has no such type, so a same-file `start` or `has`, or
+ * a short-name guess, is never the target. Only same_module and the name-guess
+ * strategies are dropped; an import-map hit names its binding and stays. */
+static inline bool cbm_pipeline_ts_receiver_type_unindexed(CBMLanguage lang,
+                                                           const CBMResolvedCallArray *arr,
+                                                           const CBMCall *call,
+                                                           const char *strategy,
+                                                           const cbm_registry_t *registry) {
+    if (lang != CBM_LANG_JAVASCRIPT && lang != CBM_LANG_TYPESCRIPT && lang != CBM_LANG_TSX &&
+        lang != CBM_LANG_ARKTS) {
+        return false;
+    }
+    if (!call || !call->is_method || !strategy ||
+        (strcmp(strategy, "same_module") != 0 && !cbm_name_guess_strategy(strategy))) {
+        return false;
+    }
+    return cbm_pipeline_receiver_type_unindexed(arr, call, registry,
+                                                "lsp_ts_method_typed_unindexed");
+}
+
+/* A call the TS resolver proved cannot reach a declaration of this module by name:
+ * a bare call to a parameter (`organiserOrg()` in `mayPlaceAt(..., organiserOrg)`),
+ * or a member call on a runtime global the file never declares or imports
+ * (`Notification.requestPermission()`). Its sub-floor `lsp_ts_not_module_decl` row
+ * refuses a same_module match (a same-named const nested in another function, or an
+ * object literal's property), an import_map match (a parameter that shadows an import:
+ * `function step(log = noop) { log() }` beside `import { log }`; a global's row is
+ * emitted only for a name the file does not import) and a name guess. */
+/* True when the TS resolver left a `row` invocation row at this call's site. */
+static inline bool cbm_pipeline_ts_site_row(const CBMResolvedCallArray *arr, const CBMCall *call,
+                                            const char *row) {
+    for (int i = 0; i < arr->count; i++) {
+        const CBMResolvedCall *rc = &arr->items[i];
+        if (rc->kind != CBM_RESOLVED_INVOCATION || !rc->caller_qn || !rc->callee_qn ||
+            !rc->strategy || strcmp(rc->strategy, row) != 0 ||
+            strcmp(rc->caller_qn, call->enclosing_func_qn) != 0) {
+            continue;
+        }
+        int site_rank = cbm_pipeline_invocation_site_rank(rc, call);
+        if (site_rank != 0 && cbm_pipeline_invocation_leaf_matches(rc, call, site_rank)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static inline bool cbm_pipeline_ts_not_module_decl(CBMLanguage lang,
+                                                   const CBMResolvedCallArray *arr,
+                                                   const CBMCall *call, const char *strategy) {
+    if (lang != CBM_LANG_JAVASCRIPT && lang != CBM_LANG_TYPESCRIPT && lang != CBM_LANG_TSX &&
+        lang != CBM_LANG_ARKTS) {
+        return false;
+    }
+    if (!arr || !call || !call->enclosing_func_qn || !call->callee_name || !strategy ||
+        (strcmp(strategy, "same_module") != 0 && strcmp(strategy, "import_map") != 0 &&
+         strcmp(strategy, "import_map_suffix") != 0 && !cbm_name_guess_strategy(strategy))) {
+        return false;
+    }
+    return cbm_pipeline_ts_site_row(arr, call, "lsp_ts_not_module_decl");
+}
+
+/* A member call on a runtime global in a file that augments the globals (`declare global
+ * { interface Window { gtag(...) } }` and `window.gtag = function gtag() {}`): the TS
+ * resolver's sub-floor `lsp_ts_augmented_global` row says the file's own declaration is
+ * what `window.gtag()` runs. Exempts the call from the builtin-global receiver gate
+ * (cbm_suppress_same_module_bound_receiver) at both resolver sites. */
+static inline bool cbm_pipeline_ts_augmented_global(CBMLanguage lang,
+                                                    const CBMResolvedCallArray *arr,
+                                                    const CBMCall *call) {
+    if (lang != CBM_LANG_JAVASCRIPT && lang != CBM_LANG_TYPESCRIPT && lang != CBM_LANG_TSX &&
+        lang != CBM_LANG_ARKTS) {
+        return false;
+    }
+    if (!arr || !call || !call->enclosing_func_qn || !call->callee_name) {
+        return false;
+    }
+    return cbm_pipeline_ts_site_row(arr, call, "lsp_ts_augmented_global");
+}
+
+/* A member call on what an unknown call returned (`const res = await handler(req);
+ * res.json()`), whose name this file keys only in literals handed INTO a call (a test's
+ * `{ json: async () => body }`): the same_module match went by the last word alone. */
+static inline bool cbm_pipeline_ts_opaque_receiver(CBMLanguage lang,
+                                                   const CBMResolvedCallArray *arr,
+                                                   const CBMCall *call, const char *strategy) {
+    if (lang != CBM_LANG_JAVASCRIPT && lang != CBM_LANG_TYPESCRIPT && lang != CBM_LANG_TSX &&
+        lang != CBM_LANG_ARKTS) {
+        return false;
+    }
+    if (!arr || !call || !call->enclosing_func_qn || !call->callee_name || !strategy ||
+        strcmp(strategy, "same_module") != 0) {
+        return false;
+    }
+    for (int i = 0; i < arr->count; i++) {
+        const CBMResolvedCall *rc = &arr->items[i];
+        if (rc->kind != CBM_RESOLVED_INVOCATION || !rc->caller_qn || !rc->callee_qn ||
+            !rc->strategy || strcmp(rc->strategy, "lsp_ts_opaque_receiver") != 0 ||
+            strcmp(rc->caller_qn, call->enclosing_func_qn) != 0) {
+            continue;
+        }
+        int site_rank = cbm_pipeline_invocation_site_rank(rc, call);
+        if (site_rank != 0 && cbm_pipeline_invocation_leaf_matches(rc, call, site_rank)) {
+            return true;
         }
     }
     return false;

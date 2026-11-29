@@ -512,6 +512,11 @@ bool cbm_suppress_external_import_shadow(const char *callee_name, const char *st
                                          const CBMHashTable *indexed_packages,
                                          const CBMHashTable *declared_packages);
 
+/* The guard above's in-tree test for one JS/TS specifier: relative/absolute,
+ * or a package `indexed_packages` (the pipeline package map) declares. NULL
+ * map = the shape test only. Pure. */
+bool cbm_import_specifier_in_tree(const char *module_path, const CBMHashTable *indexed_packages);
+
 /* Go analog of the TS/JS guard, same failure class: a selector call whose
  * receiver the Go LSP could not type must not be bound by a receiver-blind
  * short-name strategy. Drops suffix_match / fuzzy always, and unique_name only
@@ -540,6 +545,13 @@ bool cbm_go_suppress_bare_init_bind(bool is_go, bool is_member, const char *name
  * Pure; unit-tested in test_registry.c. */
 bool cbm_suppress_weak_import_bound_call(bool enabled, bool import_binding_contradicts,
                                          const char *strategy);
+
+/* True for a match made by spelling alone: the weak drop-list plus
+ * qualified_suffix (`console.log` -> a project module named console). The
+ * JS/TS name-binding guard drops such a match when the file's binding excludes
+ * the target (cbm_js_ts_binding_excludes_target); import_map / same_module /
+ * lsp_* matches are never name guesses. Pure; unit-tested in test_registry.c. */
+bool cbm_name_guess_strategy(const char *strategy);
 
 /* #725: drop a suffix_match CALLS edge when the caller language and the
  * target file's language disagree. unique_name (candidates == 1) is #1572

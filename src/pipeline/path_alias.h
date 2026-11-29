@@ -99,4 +99,9 @@ enum { CBM_PATH_ALIAS_RESULT_MAX = 4096 };
 bool cbm_path_alias_resolve_into(const cbm_path_alias_map_t *map, const char *module_path,
                                  char *out, size_t cap);
 
+/* True when an explicit alias entry (tsconfig `paths`) matches module_path.
+ * The baseUrl fallback does not count: it applies to any sub-path-ish bare
+ * name, `next/headers` included, so it is no evidence the import is in-tree. */
+bool cbm_path_alias_matches_entry(const cbm_path_alias_map_t *map, const char *module_path);
+
 #endif /* CBM_PATH_ALIAS_H */

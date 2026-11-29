@@ -1291,6 +1291,51 @@ TEST(tslsp_jsx_exported_arrow_component_resolves_in_same_module) {
     PASS();
 }
 
+/* A `forwardRef`/`memo` component is ONE definition, Function `Button`: a
+ * Variable of the same name would be a second def for one QN, which the graph
+ * merges as a name collision. A memo's second argument (`areEqual`) is no
+ * component, and an unknown wrapper keeps its Variable. */
+// mutation-checked 2026-10-25: kept minting the Variable for a wrapped component -> red, Button=2 defs (the graph merge hides it, so edge_imports stays green)
+TEST(tslsp_wrapped_component_is_one_function_def) {
+    CBMFileResult *r =
+        extract_tsx("import * as React from \"react\";\n"
+                    "import { memo } from \"react\";\n"
+                    "export const Button = React.forwardRef<HTMLButtonElement, {}>((p, ref) => "
+                    "<b ref={ref}/>);\n"
+                    "export const Row = memo(() => <i/>, (a, b) => a === b);\n"
+                    "export const Thing = makeThing(() => 1);\n");
+    ASSERT_NOT_NULL(r);
+    int button = 0, button_fn = 0, row_fn = 0, funcs = 0, thing_var = 0, thing_fn = 0;
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        if (!d->name || !d->label)
+            continue;
+        bool fn = strcmp(d->label, "Function") == 0;
+        funcs += fn;
+        if (strcmp(d->name, "Button") == 0) {
+            button++;
+            button_fn += fn;
+        }
+        row_fn += fn && strcmp(d->name, "Row") == 0;
+        thing_var += strcmp(d->name, "Thing") == 0 && strcmp(d->label, "Variable") == 0;
+        thing_fn += fn && strcmp(d->name, "Thing") == 0;
+    }
+    if (button != 1 || button_fn != 1 || row_fn != 1 || funcs != 2 || thing_var != 1 ||
+        thing_fn != 0) {
+        printf("  wrapped defs: Button=%d (Function %d) Row Function=%d functions=%d "
+               "Thing Variable=%d Function=%d\n",
+               button, button_fn, row_fn, funcs, thing_var, thing_fn);
+    }
+    cbm_free_result(r);
+    ASSERT_EQ(button, 1);
+    ASSERT_EQ(button_fn, 1);
+    ASSERT_EQ(row_fn, 1);
+    ASSERT_EQ(funcs, 2);
+    ASSERT_EQ(thing_var, 1);
+    ASSERT_EQ(thing_fn, 0);
+    PASS();
+}
+
 /* A callable value named like a module component owns the JSX tag.  The LSP
  * pass must not confidently redirect it to the module function, and the
  * carrier must require semantic resolution so graph construction cannot do
@@ -2375,6 +2420,58 @@ TEST(tslsp_crossfile_new_expression_receiver_issue1354) {
                                    "lsp_ts_method"));
     ASSERT_FALSE(
         has_exact_resolved(&out2, "test.shadow.viaShadow", "test.conn.Conn.ping", "lsp_ts_method"));
+
+    cbm_arena_destroy(&arena);
+    PASS();
+}
+
+/* A builtin call reports lsp_ts_stdlib, so the pipeline can tell it leaves the
+ * project: the bare QN `console.log` otherwise binds to a project module that
+ * happens to be called console (`test.console.log`). A project method keeps its
+ * own strategy. Driven through the production Tier-2 path. */
+// mutation-checked 2026-10-17: stopped the resolver reporting lsp_ts_stdlib -> the lsp_ts_stdlib assert red
+TEST(tslsp_builtin_call_reports_stdlib_strategy) {
+    CBMLSPDef defs[] = {
+        {.qualified_name = "test.console.log",
+         .short_name = "log",
+         .label = "Function",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.console"},
+        {.qualified_name = "test.conn.Conn",
+         .short_name = "Conn",
+         .label = "Class",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.conn"},
+        {.qualified_name = "test.conn.Conn.ping",
+         .short_name = "ping",
+         .label = "Method",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.conn",
+         .receiver_type = "test.conn.Conn"},
+        {.qualified_name = "test.main.run",
+         .short_name = "run",
+         .label = "Function",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.main"},
+    };
+    enum { NDEFS = (int)(sizeof(defs) / sizeof(defs[0])) };
+    const char *imp_names[] = {"Conn"};
+    const char *imp_qns[] = {"test.conn"};
+
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMTypeRegistry *reg = cbm_ts_build_cross_registry(&arena, defs, NDEFS);
+    ASSERT_NOT_NULL(reg);
+
+    const char *src = "import { Conn } from './conn';\n"
+                      "export function run() {\n"
+                      "    const c = new Conn(); c.ping(); console.log('x');\n}\n";
+    CBMResolvedCallArray out = {0};
+    cbm_run_ts_lsp_cross_with_registry(&arena, src, (int)strlen(src), "test.main", false, false,
+                                       false, reg, defs, NDEFS, imp_names, imp_qns, 1, NULL, &out);
+    ASSERT_TRUE(has_exact_resolved(&out, "test.main.run", "console.log", "lsp_ts_stdlib"));
+    ASSERT_FALSE(has_exact_resolved(&out, "test.main.run", "console.log", "lsp_ts_method"));
+    ASSERT_TRUE(has_exact_resolved(&out, "test.main.run", "test.conn.Conn.ping", "lsp_ts_method"));
 
     cbm_arena_destroy(&arena);
     PASS();
@@ -5362,6 +5459,7 @@ SUITE(ts_lsp) {
     RUN_TEST(tslsp_jsx_component_resolutions_join_exact_tag_sites);
     RUN_TEST(tslsp_jsx_top_level_async_arrow_callers_keep_exact_identity);
     RUN_TEST(tslsp_jsx_exported_arrow_component_resolves_in_same_module);
+    RUN_TEST(tslsp_wrapped_component_is_one_function_def);
     RUN_TEST(tslsp_jsx_local_tag_shadow_blocks_module_component);
     RUN_TEST(tslsp_jsx_intrinsic_skipped);
     RUN_TEST(tslsp_jsx_nested_component);
@@ -5481,6 +5579,7 @@ SUITE(ts_lsp) {
     /* Cross-file resolution */
     RUN_TEST(tslsp_crossfile_method_dispatch);
     RUN_TEST(tslsp_crossfile_new_expression_receiver_issue1354);
+    RUN_TEST(tslsp_builtin_call_reports_stdlib_strategy);
     RUN_TEST(tslsp_crossfile_same_name_file_receiver_issue1354);
     RUN_TEST(tslsp_param_property_this_dispatch_issue514);
     RUN_TEST(tslsp_field_new_initializer_issue514);

@@ -53,6 +53,14 @@ enum {
      * The 10 ms cadence still paces the monitor's post-detection grace loop,
      * which does no lock probing. */
     FRONTEND_MAINTENANCE_IDLE_POLL_MS = 250,
+    /* Even at 250 ms, re-proving the path on every probe kept every idle
+     * Windows process at ~1,100 file-system operations a second (~100
+     * CreateFileW calls) for its whole life, and a filter driver that leaks a
+     * record per open turned that into kernel pool exhaustion after days. The
+     * monitor now keeps the validated maintenance-file handle and probes it
+     * (one lock + unlock, no open); the full path proof runs on this interval,
+     * so a replaced lock file or directory is still noticed within 5 s. */
+    FRONTEND_MAINTENANCE_REPROVE_MS = 5000,
     /* The owner thread may be draining a supervised process tree. Preserve the
      * supervisor's complete graceful + forced-settle window before the monitor
      * fail-stops the process, plus scheduling/teardown margin. */
@@ -166,7 +174,7 @@ uint32_t cbm_daemon_frontend_test_monitor_idle_sleep_ms(void) {
 #endif
 
 static cbm_version_cohort_maintenance_presence_t frontend_observe_maintenance(
-    cbm_version_cohort_manager_t *manager, bool independent_monitor) {
+    cbm_version_cohort_maintenance_observer_t *observer, bool independent_monitor) {
 #if defined(CBM_ENABLE_TEST_SEAMS) && CBM_ENABLE_TEST_SEAMS
     if (independent_monitor) {
         atomic_fetch_add_explicit(&frontend_test_monitor_observation_count, 1,
@@ -184,14 +192,32 @@ static cbm_version_cohort_maintenance_presence_t frontend_observe_maintenance(
 #else
     (void)independent_monitor;
 #endif
-    return cbm_version_cohort_maintenance_presence_terminal(manager);
+    return cbm_version_cohort_maintenance_observer_poll(observer);
+}
+
+/* The monitor's observer is freed only on the paths that return; every other
+ * path ends the process, which releases the retained handle natively. */
+static void *frontend_maintenance_monitor_finish(
+    cbm_version_cohort_maintenance_observer_t **observer_io) {
+    if (*observer_io &&
+        cbm_version_cohort_maintenance_observer_free(observer_io) != CBM_PRIVATE_FILE_LOCK_OK) {
+        /* Returning would let the owner free the manager under a still
+         * registered observer; fail closed exactly as an observation error. */
+        _Exit(EXIT_FAILURE);
+    }
+    return NULL;
 }
 
 static void *frontend_maintenance_monitor_worker(void *opaque) {
     cbm_daemon_maintenance_monitor_t *monitor = opaque;
+    /* NULL (manager closing or allocation failure) polls as UNSAFE below and
+     * fails closed, as a failed one-shot registration did before. */
+    cbm_version_cohort_maintenance_observer_t *observer =
+        cbm_version_cohort_maintenance_observer_new(monitor->manager,
+                                                    FRONTEND_MAINTENANCE_REPROVE_MS);
     while (!atomic_load_explicit(&monitor->stopping, memory_order_acquire)) {
         cbm_version_cohort_maintenance_presence_t presence =
-            frontend_observe_maintenance(monitor->manager, true);
+            frontend_observe_maintenance(observer, true);
         if (presence == CBM_VERSION_COHORT_MAINTENANCE_ABSENT) {
             uint32_t idle_ms = FRONTEND_MAINTENANCE_IDLE_POLL_MS;
 #if defined(CBM_ENABLE_TEST_SEAMS) && CBM_ENABLE_TEST_SEAMS
@@ -224,7 +250,7 @@ static void *frontend_maintenance_monitor_worker(void *opaque) {
                 cbm_usleep(FRONTEND_MAINTENANCE_POLL_MS * 1000U);
             }
             if (atomic_load_explicit(&monitor->stopping, memory_order_acquire)) {
-                return NULL;
+                return frontend_maintenance_monitor_finish(&observer);
             }
             _Exit(monitor->exit_code);
         }
@@ -234,7 +260,7 @@ static void *frontend_maintenance_monitor_worker(void *opaque) {
          * process teardown release SQLite and cohort ownership. */
         _Exit(EXIT_FAILURE);
     }
-    return NULL;
+    return frontend_maintenance_monitor_finish(&observer);
 }
 
 static cbm_daemon_maintenance_monitor_t *frontend_maintenance_monitor_start(

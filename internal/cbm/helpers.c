@@ -8,6 +8,7 @@
 #include "foundation/log.h"      // cbm_log_error -- walker stack allocation failure
 #include "foundation/mem_core.h" // cbm_alloc/cbm_realloc/cbm_free -- walker stacks
 #include <stdlib.h>              // calloc/free for the symbol-set cache
+#include <stdatomic.h>           // the list-name build counter
 
 enum {
     MIN_ROUTE_LEN = 3,
@@ -2860,4 +2861,885 @@ const char *cbm_template_string_text(CBMArena *a, TSNode node, const char *sourc
         return NULL;
     }
     return cbm_arena_strndup(a, buf, pos);
+}
+
+bool cbm_ts_field_object_member(TSNode node, TSNode *field_name, TSNode *key_name) {
+    const char *k = ts_node_type(node);
+    TSNode obj;
+    TSNode key;
+    if (strcmp(k, "method_definition") == 0) {
+        obj = ts_node_parent(node);
+        key = ts_node_child_by_field_name(node, TS_FIELD("name"));
+    } else if (strcmp(k, "arrow_function") == 0 || strcmp(k, "function_expression") == 0 ||
+               strcmp(k, "function") == 0) {
+        TSNode pair = ts_node_parent(node);
+        if (ts_node_is_null(pair) || strcmp(ts_node_type(pair), "pair") != 0) {
+            return false;
+        }
+        TSNode value = ts_node_child_by_field_name(pair, TS_FIELD("value"));
+        if (ts_node_is_null(value) || !ts_node_eq(value, node)) {
+            return false;
+        }
+        obj = ts_node_parent(pair);
+        key = ts_node_child_by_field_name(pair, TS_FIELD("key"));
+    } else {
+        return false;
+    }
+    if (ts_node_is_null(obj) || strcmp(ts_node_type(obj), "object") != 0 || ts_node_is_null(key) ||
+        strcmp(ts_node_type(key), "property_identifier") != 0) {
+        return false;
+    }
+    TSNode field = ts_node_parent(obj);
+    if (ts_node_is_null(field)) {
+        return false;
+    }
+    TSNode fname;
+    if (strcmp(ts_node_type(field), "public_field_definition") == 0) {
+        fname = ts_node_child_by_field_name(field, TS_FIELD("name"));
+    } else if (strcmp(ts_node_type(field), "field_definition") == 0) {
+        fname = ts_node_child_by_field_name(field, TS_FIELD("property"));
+    } else {
+        return false;
+    }
+    TSNode fvalue = ts_node_child_by_field_name(field, TS_FIELD("value"));
+    if (ts_node_is_null(fvalue) || !ts_node_eq(fvalue, obj) || ts_node_is_null(fname) ||
+        strcmp(ts_node_type(fname), "property_identifier") != 0) {
+        return false;
+    }
+    *field_name = fname;
+    *key_name = key;
+    return true;
+}
+
+static bool js_text_is(TSNode node, const char *source, const char *want) {
+    if (ts_node_is_null(node) || !source) {
+        return false;
+    }
+    uint32_t start = ts_node_start_byte(node);
+    uint32_t end = ts_node_end_byte(node);
+    size_t len = strlen(want);
+    return end >= start && (size_t)(end - start) == len && memcmp(source + start, want, len) == 0;
+}
+
+/* `forwardRef` / `memo`, bare (named imports from react) or on `React`. */
+static bool js_component_wrapper_callee(TSNode callee, const char *source) {
+    if (ts_node_is_null(callee)) {
+        return false;
+    }
+    const char *k = ts_node_type(callee);
+    if (strcmp(k, "identifier") == 0) {
+        return js_text_is(callee, source, "forwardRef") || js_text_is(callee, source, "memo");
+    }
+    if (strcmp(k, "member_expression") != 0) {
+        return false;
+    }
+    TSNode obj = ts_node_child_by_field_name(callee, TS_FIELD("object"));
+    TSNode prop = ts_node_child_by_field_name(callee, TS_FIELD("property"));
+    return js_text_is(obj, source, "React") &&
+           (js_text_is(prop, source, "forwardRef") || js_text_is(prop, source, "memo"));
+}
+
+enum { JS_WRAPPER_DEPTH_MAX = 4 };
+
+TSNode cbm_js_wrapped_component_fn(TSNode value, const char *source) {
+    TSNode null_node = {0};
+    TSNode cur = value;
+    for (int depth = 0; depth < JS_WRAPPER_DEPTH_MAX && !ts_node_is_null(cur) &&
+                        strcmp(ts_node_type(cur), "call_expression") == 0;
+         depth++) {
+        if (!js_component_wrapper_callee(ts_node_child_by_field_name(cur, TS_FIELD("function")),
+                                         source)) {
+            return null_node;
+        }
+        TSNode args = ts_node_child_by_field_name(cur, TS_FIELD("arguments"));
+        if (ts_node_is_null(args) || ts_node_named_child_count(args) == 0) {
+            return null_node;
+        }
+        TSNode first = ts_node_named_child(args, 0);
+        if (strcmp(ts_node_type(first), "arrow_function") == 0) {
+            return first;
+        }
+        cur = first;
+    }
+    return null_node;
+}
+
+TSNode cbm_js_wrapped_component_name(TSNode fn, const char *source) {
+    TSNode null_node = {0};
+    if (ts_node_is_null(fn) || strcmp(ts_node_type(fn), "arrow_function") != 0) {
+        return null_node;
+    }
+    TSNode call = fn;
+    for (int depth = 0; depth < JS_WRAPPER_DEPTH_MAX; depth++) {
+        TSNode args = ts_node_parent(call);
+        if (ts_node_is_null(args) || strcmp(ts_node_type(args), "arguments") != 0) {
+            return null_node;
+        }
+        call = ts_node_parent(args);
+        if (ts_node_is_null(call) || strcmp(ts_node_type(call), "call_expression") != 0) {
+            return null_node;
+        }
+        TSNode decl = ts_node_parent(call);
+        if (ts_node_is_null(decl) || strcmp(ts_node_type(decl), "variable_declarator") != 0) {
+            continue;
+        }
+        TSNode value = ts_node_child_by_field_name(decl, TS_FIELD("value"));
+        TSNode name = ts_node_child_by_field_name(decl, TS_FIELD("name"));
+        if (ts_node_is_null(value) || !ts_node_eq(value, call) || ts_node_is_null(name) ||
+            strcmp(ts_node_type(name), "identifier") != 0 ||
+            !ts_node_eq(cbm_js_wrapped_component_fn(value, source), fn)) {
+            return null_node;
+        }
+        return name;
+    }
+    return null_node;
+}
+
+/* True when `name` is declared at the top of the file `node` is in: a `const`/`let`/
+ * `var` binding, a function or a class, exported or not. */
+static bool js_top_level_declares(TSNode node, const char *source, const char *name, size_t nl) {
+    TSNode root = node;
+    for (TSNode p = ts_node_parent(root); !ts_node_is_null(p); p = ts_node_parent(p))
+        root = p;
+    uint32_t rn = ts_node_named_child_count(root);
+    for (uint32_t i = 0; i < rn; i++) {
+        TSNode st = ts_node_named_child(root, i);
+        if (strcmp(ts_node_type(st), "export_statement") == 0) {
+            TSNode d = ts_node_child_by_field_name(st, TS_FIELD("declaration"));
+            if (ts_node_is_null(d))
+                continue;
+            st = d;
+        }
+        const char *k = ts_node_type(st);
+        TSNode names[16];
+        int nn = 0;
+        if (strcmp(k, "lexical_declaration") == 0 || strcmp(k, "variable_declaration") == 0) {
+            uint32_t dn = ts_node_named_child_count(st);
+            for (uint32_t j = 0; j < dn && nn < 16; j++) {
+                TSNode vd = ts_node_named_child(st, j);
+                if (strcmp(ts_node_type(vd), "variable_declarator") == 0)
+                    names[nn++] = ts_node_child_by_field_name(vd, TS_FIELD("name"));
+            }
+        } else if (strcmp(k, "function_declaration") == 0 || strcmp(k, "class_declaration") == 0 ||
+                   strcmp(k, "generator_function_declaration") == 0) {
+            names[nn++] = ts_node_child_by_field_name(st, TS_FIELD("name"));
+        }
+        for (int j = 0; j < nn; j++) {
+            if (ts_node_is_null(names[j]))
+                continue;
+            uint32_t s = ts_node_start_byte(names[j]);
+            uint32_t e = ts_node_end_byte(names[j]);
+            if (e > s && (size_t)(e - s) == nl && memcmp(source + s, name, nl) == 0)
+                return true;
+        }
+    }
+    return false;
+}
+
+/* `{...}` itself, or the element of `{...}[]`, `readonly {...}[]`, `Array<{...}>` and
+ * `ReadonlyArray<{...}>` (`*list` set); a null node otherwise. */
+static TSNode ts_var_object_type_of(TSNode t, const char *source, bool *list) {
+    TSNode none = {0};
+    if (ts_node_is_null(t)) {
+        return none;
+    }
+    const char *k = ts_node_type(t);
+    if (strcmp(k, "object_type") == 0) {
+        return t;
+    }
+    if (strcmp(k, "readonly_type") == 0) {
+        t = ts_node_named_child(t, 0);
+        k = ts_node_is_null(t) ? "" : ts_node_type(t);
+    }
+    if (strcmp(k, "array_type") == 0) {
+        TSNode e = ts_node_named_child(t, 0);
+        if (!ts_node_is_null(e) && strcmp(ts_node_type(e), "object_type") == 0) {
+            *list = true;
+            return e;
+        }
+        return none;
+    }
+    if (strcmp(k, "generic_type") == 0) {
+        TSNode gname = ts_node_child_by_field_name(t, TS_FIELD("name"));
+        TSNode targs = ts_node_child_by_field_name(t, TS_FIELD("type_arguments"));
+        if (ts_node_is_null(gname) || ts_node_is_null(targs) ||
+            ts_node_named_child_count(targs) != 1) {
+            return none;
+        }
+        uint32_t s = ts_node_start_byte(gname);
+        uint32_t e = ts_node_end_byte(gname);
+        bool arr = (e - s == 5 && memcmp(source + s, "Array", 5) == 0) ||
+                   (e - s == 13 && memcmp(source + s, "ReadonlyArray", 13) == 0);
+        TSNode el = ts_node_named_child(targs, 0);
+        if (arr && !ts_node_is_null(el) && strcmp(ts_node_type(el), "object_type") == 0) {
+            *list = true;
+            return el;
+        }
+    }
+    return none;
+}
+
+TSNode cbm_ts_var_object_type(TSNode decl, const char *source, bool *list) {
+    TSNode none = {0};
+    *list = false;
+    if (ts_node_is_null(decl) || !source ||
+        strcmp(ts_node_type(decl), "variable_declarator") != 0) {
+        return none;
+    }
+    TSNode name = ts_node_child_by_field_name(decl, TS_FIELD("name"));
+    TSNode st = ts_node_parent(decl);
+    TSNode up = ts_node_is_null(st) ? st : ts_node_parent(st);
+    if (!ts_node_is_null(up) && strcmp(ts_node_type(up), "export_statement") == 0) {
+        up = ts_node_parent(up);
+    }
+    if (ts_node_is_null(name) || strcmp(ts_node_type(name), "identifier") != 0 ||
+        ts_node_is_null(up) || strcmp(ts_node_type(up), "program") != 0) {
+        return none;
+    }
+    TSNode value = ts_node_child_by_field_name(decl, TS_FIELD("value"));
+    TSNode ann = ts_node_child_by_field_name(decl, TS_FIELD("type"));
+    if (!ts_node_is_null(ann)) {
+        TSNode obj = ts_var_object_type_of(ts_node_named_child(ann, 0), source, list);
+        /* `const X: { k(): T } = { k: () => ... }`: the literal's own functions are
+         * already `module.X.k`, the QN a type member would take. */
+        if (!*list && !ts_node_is_null(obj) && !ts_node_is_null(value) &&
+            strcmp(ts_node_type(value), "object") == 0) {
+            return none;
+        }
+        return obj;
+    }
+    if (!ts_node_is_null(value) && strcmp(ts_node_type(value), "as_expression") == 0) {
+        TSNode inner = ts_node_named_child(value, 0);
+        TSNode type = ts_node_named_child(value, ts_node_named_child_count(value) - 1);
+        if (!ts_node_is_null(inner) && strcmp(ts_node_type(inner), "object") != 0 &&
+            !ts_node_eq(inner, type)) {
+            return ts_var_object_type_of(type, source, list);
+        }
+    }
+    return none;
+}
+
+bool cbm_js_pair_name_is_shadowed(CBMArena *a, TSNode fn, const char *source, CBMLanguage lang) {
+    if (ts_node_is_null(fn) || !source || !a)
+        return false;
+    /* `{ k() {} }` is named by its key as `{ k: () => {} }` is: the same collision. */
+    bool method = strcmp(ts_node_type(fn), "method_definition") == 0;
+    if (!method && strcmp(ts_node_type(fn), "arrow_function") != 0 &&
+        strcmp(ts_node_type(fn), "function_expression") != 0)
+        return false;
+    /* `{ k: function own() {} }` is named `own`, not by its key. */
+    if (strcmp(ts_node_type(fn), "function_expression") == 0 &&
+        !ts_node_is_null(ts_node_child_by_field_name(fn, TS_FIELD("name"))))
+        return false;
+    TSNode pair = method ? fn : ts_node_parent(fn);
+    if (ts_node_is_null(pair) ||
+        (method ? ts_node_is_null(ts_node_parent(fn)) ||
+                      strcmp(ts_node_type(ts_node_parent(fn)), "object") != 0
+                : strcmp(ts_node_type(pair), "pair") != 0))
+        return false;
+    /* TS_FIELD takes sizeof of its literal: one literal per call, never a ternary. */
+    TSNode key = method ? ts_node_child_by_field_name(pair, TS_FIELD("name"))
+                        : ts_node_child_by_field_name(pair, TS_FIELD("key"));
+    if (ts_node_is_null(key) || strcmp(ts_node_type(key), "property_identifier") != 0)
+        return false;
+    /* Only an arrow the namers call `module.key` can collide: one a literal held by a
+     * variable names under that variable (`module.VAR.key`, cbm_ts_held_function), and
+     * one inside a class under the class. Every other key-named arrow, wherever its
+     * literal sits (a mock factory's argument, a local `const Api = {...}`, a nested
+     * `default: { coach: {...} }`), is `module.key`. */
+    for (TSNode p = ts_node_parent(pair); !ts_node_is_null(p); p = ts_node_parent(p)) {
+        const char *pk = ts_node_type(p);
+        if (strcmp(pk, "class_body") == 0 || strcmp(pk, "class_declaration") == 0 ||
+            strcmp(pk, "class") == 0 || strcmp(pk, "abstract_class_declaration") == 0)
+            return false;
+    }
+    CBMTsHeld held;
+    if (cbm_ts_held_function(a, fn, source, lang, &held))
+        return false;
+    uint32_t s = ts_node_start_byte(key);
+    uint32_t e = ts_node_end_byte(key);
+    return e > s && js_top_level_declares(fn, source, source + s, (size_t)(e - s));
+}
+
+/* The type name a TS annotation names directly (`Check`), or as the element of an
+ * array (`Check[]`, `readonly Check[]`, `Array<Check>`) when `element` is set.
+ * NULL for anything else: a union, a generic other than Array, a qualified name. */
+static TSNode ts_contract_type_name(TSNode type, bool element) {
+    TSNode null_node = {0};
+    if (!ts_node_is_null(type) && strcmp(ts_node_type(type), "type_annotation") == 0) {
+        type = ts_node_named_child(type, 0);
+    }
+    if (ts_node_is_null(type)) {
+        return null_node;
+    }
+    if (!element) {
+        return strcmp(ts_node_type(type), "type_identifier") == 0 ? type : null_node;
+    }
+    if (strcmp(ts_node_type(type), "readonly_type") == 0) {
+        type = ts_node_named_child(type, 0);
+    }
+    if (!ts_node_is_null(type) && strcmp(ts_node_type(type), "array_type") == 0) {
+        return ts_contract_type_name(ts_node_named_child(type, 0), false);
+    }
+    if (!ts_node_is_null(type) && strcmp(ts_node_type(type), "generic_type") == 0) {
+        TSNode gname = ts_node_child_by_field_name(type, TS_FIELD("name"));
+        TSNode targs = ts_node_child_by_field_name(type, TS_FIELD("type_arguments"));
+        if (!ts_node_is_null(gname) && strcmp(ts_node_type(gname), "type_identifier") == 0 &&
+            !ts_node_is_null(targs) && ts_node_named_child_count(targs) == 1) {
+            return ts_contract_type_name(ts_node_named_child(targs, 0), false);
+        }
+    }
+    return null_node;
+}
+
+/* The variable a literal's holder initializes: the declarator itself, or the one
+ * whose value is `holder` (a `{...} satisfies T`). NULL node otherwise. */
+static TSNode ts_holder_variable_name(TSNode holder) {
+    TSNode null_node = {0};
+    TSNode decl = holder;
+    if (strcmp(ts_node_type(holder), "variable_declarator") != 0) {
+        decl = ts_node_parent(holder);
+        if (ts_node_is_null(decl) || strcmp(ts_node_type(decl), "variable_declarator") != 0) {
+            return null_node;
+        }
+        TSNode value = ts_node_child_by_field_name(decl, TS_FIELD("value"));
+        if (ts_node_is_null(value) || !ts_node_eq(value, holder)) {
+            return null_node;
+        }
+    }
+    TSNode name = ts_node_child_by_field_name(decl, TS_FIELD("name"));
+    return !ts_node_is_null(name) && strcmp(ts_node_type(name), "identifier") == 0 ? name
+                                                                                   : null_node;
+}
+
+/* ── A list element's name segment ───────────────────────────────────────
+ * `DRIFT_CHECKS: DriftCheck[] = [{ key: 'roster-duplication', sampleSql }, ...]`:
+ * each element's functions are named under the element's own name, so the nine
+ * `sampleSql`s are nine nodes, not one. The name is the first of these fields,
+ * in this order, whose value is a plain string; position (`_<i>`) only when an
+ * element has none, or shares its sanitized name with another element (then
+ * every element sharing it goes positional, so the result does not depend on
+ * which was written first). Building a list's segments needs every element, so
+ * they are built once per list and cached, or naming n functions is O(n^2). */
+static const char *const ts_entry_name_fields[] = {"key",  "name", "id",    "label",
+                                                   "code", "slug", "title", "field"};
+enum { TS_ENTRY_NAME_FIELDS = 8, TS_ENTRY_SEG_MAX = 64, TS_HELD_DEPTH_MAX = 8 };
+
+/* `text` sanitized to [A-Za-z0-9_-] (anything else becomes '-', runs collapse,
+ * ends trimmed, at most TS_ENTRY_SEG_MAX bytes) into `out`. Empty when nothing
+ * survives, and when the result reads like a position (`3`, `_3`), which only
+ * `_<i>` may. */
+static void ts_entry_sanitize(const char *text, size_t len, char *out) {
+    size_t n = 0;
+    for (size_t i = 0; i < len && n < TS_ENTRY_SEG_MAX; i++) {
+        unsigned char c = (unsigned char)text[i];
+        bool keep = isalnum(c) || c == '_' || c == '-';
+        if (!keep || c == '-') {
+            if (n > 0 && out[n - 1] != '-') {
+                out[n++] = '-';
+            }
+            continue;
+        }
+        out[n++] = (char)c;
+    }
+    while (n > 0 && out[n - 1] == '-') {
+        n--;
+    }
+    out[n] = '\0';
+    size_t d = out[0] == '_' ? 1 : 0;
+    bool digits = out[d] != '\0';
+    for (size_t i = d; out[i]; i++) {
+        digits = digits && isdigit((unsigned char)out[i]);
+    }
+    if (digits) {
+        out[0] = '\0';
+    }
+}
+
+/* The element's own name (sanitized into `out`), or "" when it has none. */
+static void ts_entry_name(TSNode obj, const char *source, char *out) {
+    out[0] = '\0';
+    int best = TS_ENTRY_NAME_FIELDS;
+    TSNode best_value = {0};
+    uint32_t n = ts_node_named_child_count(obj);
+    for (uint32_t i = 0; i < n; i++) {
+        TSNode p = ts_node_named_child(obj, i);
+        if (strcmp(ts_node_type(p), "pair") != 0) {
+            continue;
+        }
+        TSNode key = ts_node_child_by_field_name(p, TS_FIELD("key"));
+        TSNode value = ts_node_child_by_field_name(p, TS_FIELD("value"));
+        if (ts_node_is_null(key) || ts_node_is_null(value) ||
+            strcmp(ts_node_type(key), "property_identifier") != 0) {
+            continue;
+        }
+        const char *vk = ts_node_type(value);
+        bool plain = strcmp(vk, "string") == 0 ||
+                     (strcmp(vk, "template_string") == 0 &&
+                      ts_node_is_null(cbm_find_child_by_kind(value, "template_substitution")));
+        if (!plain) {
+            continue;
+        }
+        uint32_t ks = ts_node_start_byte(key);
+        uint32_t kl = ts_node_end_byte(key) - ks;
+        for (int f = 0; f < best; f++) {
+            if (strlen(ts_entry_name_fields[f]) == kl &&
+                memcmp(source + ks, ts_entry_name_fields[f], kl) == 0) {
+                best = f;
+                best_value = value;
+                break;
+            }
+        }
+    }
+    if (best == TS_ENTRY_NAME_FIELDS) {
+        return;
+    }
+    uint32_t vs = ts_node_start_byte(best_value);
+    uint32_t ve = ts_node_end_byte(best_value);
+    if (ve - vs < 2) {
+        return;
+    }
+    ts_entry_sanitize(source + vs + 1, ve - vs - 2, out); /* drop the quotes */
+}
+
+typedef struct {
+    const void *tree; /* NULL = empty slot */
+    uint32_t start;   /* the list's own span */
+    uint32_t end;
+    int count;
+    uint32_t *elem_start; /* ascending: elements in source order */
+    char (*seg)[TS_ENTRY_SEG_MAX + 2];
+} ts_held_list_t;
+
+/* Thread-local: extraction workers are independent pthreads. Keyed by the tree
+ * and the list's span, which are unique only while the file's tree is alive, so
+ * each producer clears it when it starts a file (cbm_ts_held_reset). */
+enum { TS_HELD_SLOTS = 4 };
+static CBM_TLS ts_held_list_t ts_held_cache[TS_HELD_SLOTS];
+static CBM_TLS int ts_held_next;
+/* Lists built, process-wide: a test asserts a long list is built a few times,
+ * not once per function in it (the O(n^2) shape the cache exists to prevent). */
+static _Atomic long ts_held_builds;
+
+long cbm_ts_held_list_builds(void) {
+    return atomic_load_explicit(&ts_held_builds, memory_order_relaxed);
+}
+
+/* The last untyped-exclusion answer (see ts_held_untyped_excluded): the functions one
+ * variable holds come one after another, and each would rescan the file's statements.
+ * Keyed like the list cache, so it is cleared with it when a file starts. */
+static CBM_TLS struct {
+    const void *tree;
+    uint32_t start;
+    bool excluded;
+} ts_held_excl;
+
+void cbm_ts_held_reset(void) {
+    memset(&ts_held_excl, 0, sizeof(ts_held_excl));
+    for (int i = 0; i < TS_HELD_SLOTS; i++) {
+        cbm_free(CBM_MEM_CLASS_EXTRACT, ts_held_cache[i].elem_start);
+        cbm_free(CBM_MEM_CLASS_EXTRACT, ts_held_cache[i].seg);
+        memset(&ts_held_cache[i], 0, sizeof(ts_held_cache[i]));
+    }
+    ts_held_next = 0;
+}
+
+static int ts_held_seg_cmp(const void *a, const void *b, void *segs) {
+    char (*s)[TS_ENTRY_SEG_MAX + 2] = segs;
+    return strcmp(s[*(const int *)a], s[*(const int *)b]);
+}
+
+/* qsort_r's signature differs across libcs, so a small merge sort keeps this
+ * portable: sorts `idx` by the segment each index names, O(n log n). */
+static void ts_held_sort(int *idx, int *tmp, int n, char (*segs)[TS_ENTRY_SEG_MAX + 2]) {
+    if (n < 2) {
+        return;
+    }
+    int h = n / 2;
+    ts_held_sort(idx, tmp, h, segs);
+    ts_held_sort(idx + h, tmp, n - h, segs);
+    int i = 0;
+    int j = h;
+    int k = 0;
+    while (i < h && j < n) {
+        tmp[k++] = ts_held_seg_cmp(&idx[j], &idx[i], segs) < 0 ? idx[j++] : idx[i++];
+    }
+    while (i < h) {
+        tmp[k++] = idx[i++];
+    }
+    while (j < n) {
+        tmp[k++] = idx[j++];
+    }
+    memcpy(idx, tmp, (size_t)n * sizeof(int));
+}
+
+static const ts_held_list_t *ts_held_list(TSNode list, const char *source) {
+    uint32_t start = ts_node_start_byte(list);
+    uint32_t end = ts_node_end_byte(list);
+    for (int i = 0; i < TS_HELD_SLOTS; i++) {
+        ts_held_list_t *c = &ts_held_cache[i];
+        if (c->tree == list.tree && c->start == start && c->end == end) {
+            return c;
+        }
+    }
+    atomic_fetch_add_explicit(&ts_held_builds, 1, memory_order_relaxed);
+    uint32_t total = ts_node_named_child_count(list);
+    size_t slots = (size_t)(total ? total : 1);
+    uint32_t *starts = cbm_alloc(CBM_MEM_CLASS_EXTRACT, slots * sizeof(uint32_t));
+    char (*segs)[TS_ENTRY_SEG_MAX + 2] = cbm_alloc(CBM_MEM_CLASS_EXTRACT, slots * sizeof(*segs));
+    int *idx = cbm_alloc(CBM_MEM_CLASS_EXTRACT, slots * sizeof(int));
+    int *tmp = cbm_alloc(CBM_MEM_CLASS_EXTRACT, slots * sizeof(int));
+    if (!starts || !segs || !idx || !tmp) {
+        cbm_free(CBM_MEM_CLASS_EXTRACT, starts);
+        cbm_free(CBM_MEM_CLASS_EXTRACT, segs);
+        cbm_free(CBM_MEM_CLASS_EXTRACT, idx);
+        cbm_free(CBM_MEM_CLASS_EXTRACT, tmp);
+        return NULL;
+    }
+    int n = 0;
+    TSTreeCursor cur = ts_tree_cursor_new(list);
+    if (ts_tree_cursor_goto_first_child(&cur)) {
+        do {
+            TSNode el = ts_tree_cursor_current_node(&cur);
+            if (!ts_node_is_named(el) || strcmp(ts_node_type(el), "comment") == 0) {
+                continue;
+            }
+            starts[n] = ts_node_start_byte(el);
+            segs[n][0] = '\0';
+            if (strcmp(ts_node_type(el), "object") == 0) {
+                ts_entry_name(el, source, segs[n]);
+            }
+            idx[n] = n;
+            n++;
+        } while (ts_tree_cursor_goto_next_sibling(&cur));
+    }
+    ts_tree_cursor_delete(&cur);
+    /* A name two elements share names neither: both go positional. */
+    ts_held_sort(idx, tmp, n, segs);
+    bool *dup = cbm_calloc(CBM_MEM_CLASS_EXTRACT, (size_t)(n ? n : 1) * sizeof(bool));
+    for (int i = 1; dup && i < n; i++) {
+        if (segs[idx[i]][0] && strcmp(segs[idx[i]], segs[idx[i - 1]]) == 0) {
+            dup[idx[i]] = dup[idx[i - 1]] = true;
+        }
+    }
+    for (int i = 0; i < n; i++) {
+        if (!segs[i][0] || !dup || dup[i]) {
+            snprintf(segs[i], sizeof(segs[i]), "_%d", i);
+        }
+    }
+    cbm_free(CBM_MEM_CLASS_EXTRACT, dup);
+    cbm_free(CBM_MEM_CLASS_EXTRACT, idx);
+    cbm_free(CBM_MEM_CLASS_EXTRACT, tmp);
+    ts_held_list_t *c = &ts_held_cache[ts_held_next];
+    ts_held_next = (ts_held_next + 1) % TS_HELD_SLOTS;
+    cbm_free(CBM_MEM_CLASS_EXTRACT, c->elem_start);
+    cbm_free(CBM_MEM_CLASS_EXTRACT, c->seg);
+    c->tree = list.tree;
+    c->start = start;
+    c->end = end;
+    c->count = n;
+    c->elem_start = starts;
+    c->seg = segs;
+    return c;
+}
+
+/* The segment of the element starting at `elem_start`, or NULL. */
+static const char *ts_held_entry(TSNode list, TSNode elem, const char *source) {
+    const ts_held_list_t *c = ts_held_list(list, source);
+    if (!c) {
+        return NULL;
+    }
+    uint32_t want = ts_node_start_byte(elem);
+    int lo = 0;
+    int hi = c->count - 1;
+    while (lo <= hi) {
+        int mid = lo + (hi - lo) / 2;
+        if (c->elem_start[mid] == want) {
+            return c->seg[mid];
+        }
+        if (c->elem_start[mid] < want) {
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    return NULL;
+}
+
+/* The function's own key: a `pair` value's property_identifier key, or a shorthand
+ * method's name. Sets *obj to the object literal holding it. */
+static bool ts_held_own_key(TSNode fn, TSNode *obj) {
+    const char *fk = ts_node_type(fn);
+    TSNode key;
+    if (strcmp(fk, "method_definition") == 0) {
+        *obj = ts_node_parent(fn);
+        key = ts_node_child_by_field_name(fn, TS_FIELD("name"));
+    } else {
+        TSNode pair = ts_node_parent(fn);
+        if (ts_node_is_null(pair) || strcmp(ts_node_type(pair), "pair") != 0) {
+            return false;
+        }
+        TSNode value = ts_node_child_by_field_name(pair, TS_FIELD("value"));
+        if (ts_node_is_null(value) || !ts_node_eq(value, fn)) {
+            return false;
+        }
+        *obj = ts_node_parent(pair);
+        key = ts_node_child_by_field_name(pair, TS_FIELD("key"));
+    }
+    return !ts_node_is_null(key) && strcmp(ts_node_type(key), "property_identifier") == 0;
+}
+
+/* `pair`'s property_identifier key text appended to `path` as ".key". */
+static bool ts_held_push_key(CBMArena *a, TSNode pair, const char *source, const char **segs,
+                             int *nseg) {
+    TSNode key = ts_node_child_by_field_name(pair, TS_FIELD("key"));
+    if (ts_node_is_null(key) || strcmp(ts_node_type(key), "property_identifier") != 0 ||
+        *nseg >= TS_HELD_DEPTH_MAX) {
+        return false;
+    }
+    segs[(*nseg)++] = cbm_node_text(a, key, source);
+    return segs[*nseg - 1] != NULL;
+}
+
+/* The program a `variable_declarator` sits in directly (its declaration bare, or
+ * under `export`), else a NULL node: a variable inside a function or a block. */
+static TSNode ts_held_file_program(TSNode declarator) {
+    TSNode null_node = {0};
+    TSNode decl = ts_node_parent(declarator);
+    if (ts_node_is_null(decl) || (strcmp(ts_node_type(decl), "lexical_declaration") != 0 &&
+                                  strcmp(ts_node_type(decl), "variable_declaration") != 0)) {
+        return null_node;
+    }
+    TSNode up = ts_node_parent(decl);
+    if (!ts_node_is_null(up) && strcmp(ts_node_type(up), "export_statement") == 0) {
+        up = ts_node_parent(up);
+    }
+    return !ts_node_is_null(up) && strcmp(ts_node_type(up), "program") == 0 ? up : null_node;
+}
+
+static bool ts_held_same_text(TSNode a, TSNode b, const char *source) {
+    if (ts_node_is_null(a) || ts_node_is_null(b)) {
+        return false;
+    }
+    uint32_t as = ts_node_start_byte(a);
+    uint32_t al = ts_node_end_byte(a) - as;
+    uint32_t bs = ts_node_start_byte(b);
+    return al == ts_node_end_byte(b) - bs && memcmp(source + as, source + bs, al) == 0;
+}
+
+/* Whether the file declares a type or interface named `var`, or default-exports
+ * `var` (`export default var`, `export { var as default }`). Either keeps an
+ * untyped literal's functions at `module.key`: beside a same-named type their new
+ * names would be the type's member stubs' QNs, and a default import reaches the
+ * module's own `key`, since no import fact carries the exporting file's default. */
+static bool ts_held_untyped_excluded(TSNode program, TSNode var, const char *source) {
+    uint32_t n = ts_node_named_child_count(program);
+    for (uint32_t i = 0; i < n; i++) {
+        TSNode st = ts_node_named_child(program, i);
+        const char *k = ts_node_type(st);
+        if (strcmp(k, "export_statement") == 0) {
+            TSNode value = ts_node_child_by_field_name(st, TS_FIELD("value"));
+            if (ts_held_same_text(value, var, source)) {
+                return true; /* `export default var` */
+            }
+            uint32_t cn = ts_node_child_count(st);
+            for (uint32_t j = 0; j + 1 < cn; j++) {
+                if (strcmp(ts_node_type(ts_node_child(st, j)), "=") == 0 &&
+                    ts_held_same_text(ts_node_child(st, j + 1), var, source)) {
+                    return true; /* `export = var` */
+                }
+            }
+            TSNode d = ts_node_child_by_field_name(st, TS_FIELD("declaration"));
+            if (!ts_node_is_null(d)) {
+                st = d;
+                k = ts_node_type(st);
+            } else {
+                uint32_t en = ts_node_named_child_count(st);
+                for (uint32_t j = 0; j < en; j++) {
+                    TSNode clause = ts_node_named_child(st, j);
+                    if (strcmp(ts_node_type(clause), "export_clause") != 0) {
+                        continue;
+                    }
+                    uint32_t sn = ts_node_named_child_count(clause);
+                    for (uint32_t s = 0; s < sn; s++) {
+                        TSNode spec = ts_node_named_child(clause, s);
+                        TSNode name = ts_node_child_by_field_name(spec, TS_FIELD("name"));
+                        TSNode alias = ts_node_child_by_field_name(spec, TS_FIELD("alias"));
+                        if (ts_held_same_text(name, var, source) && !ts_node_is_null(alias) &&
+                            ts_node_end_byte(alias) - ts_node_start_byte(alias) == 7 &&
+                            memcmp(source + ts_node_start_byte(alias), "default", 7) == 0) {
+                            return true; /* `export { var as default }` */
+                        }
+                        if (ts_held_same_text(name, var, source) && !ts_node_is_null(alias) &&
+                            !ts_held_same_text(alias, var, source)) {
+                            return true; /* `export { var as other }`: importers say `other` */
+                        }
+                    }
+                }
+                continue;
+            }
+        }
+        if (strcmp(k, "interface_declaration") == 0 || strcmp(k, "type_alias_declaration") == 0) {
+            if (ts_held_same_text(ts_node_child_by_field_name(st, TS_FIELD("name")), var, source)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static bool ts_held_untyped_excluded_cached(TSNode program, TSNode var, const char *source) {
+    uint32_t start = ts_node_start_byte(var);
+    if (ts_held_excl.tree != var.tree || ts_held_excl.start != start || !ts_held_excl.tree) {
+        ts_held_excl.tree = var.tree;
+        ts_held_excl.start = start;
+        ts_held_excl.excluded = ts_held_untyped_excluded(program, var, source);
+    }
+    return ts_held_excl.excluded;
+}
+
+bool cbm_ts_held_function(CBMArena *a, TSNode fn, const char *source, CBMLanguage lang,
+                          CBMTsHeld *out) {
+    if ((lang != CBM_LANG_TYPESCRIPT && lang != CBM_LANG_TSX) || !a || !source || !out) {
+        return false;
+    }
+    TSNode obj;
+    if (!ts_held_own_key(fn, &obj)) {
+        return false;
+    }
+    /* Climb to the variable, collecting segments innermost first. */
+    const char *segs[TS_HELD_DEPTH_MAX];
+    int nseg = 0;
+    bool direct = true;
+    bool element = false;
+    TSNode top = obj;
+    TSNode holder = {0};
+    for (int depth = 0;; depth++) {
+        if (ts_node_is_null(obj) || strcmp(ts_node_type(obj), "object") != 0 ||
+            depth >= TS_HELD_DEPTH_MAX) {
+            return false;
+        }
+        TSNode p = ts_node_parent(obj);
+        if (ts_node_is_null(p)) {
+            return false;
+        }
+        if (strcmp(ts_node_type(p), "pair") == 0) {
+            if (!ts_held_push_key(a, p, source, segs, &nseg)) {
+                return false;
+            }
+            direct = false;
+            obj = ts_node_parent(p);
+            continue;
+        }
+        if (strcmp(ts_node_type(p), "array") == 0) {
+            const char *seg = ts_held_entry(p, obj, source);
+            if (!seg || nseg >= TS_HELD_DEPTH_MAX) {
+                return false;
+            }
+            segs[nseg++] = cbm_arena_strdup(a, seg);
+            if (!segs[nseg - 1]) {
+                return false;
+            }
+            TSNode up = ts_node_parent(p);
+            if (!ts_node_is_null(up) && strcmp(ts_node_type(up), "pair") == 0) {
+                if (!ts_held_push_key(a, up, source, segs, &nseg)) {
+                    return false;
+                }
+                direct = false;
+                obj = ts_node_parent(up);
+                continue;
+            }
+            element = true;
+            top = p;
+            holder = up;
+            break;
+        }
+        top = obj;
+        holder = p;
+        break;
+    }
+    /* `[...] as const satisfies readonly T[]`: an `as` (in practice `as const`)
+     * sits between the literal and what types it, so step over it. */
+    while (!ts_node_is_null(holder) && strcmp(ts_node_type(holder), "as_expression") == 0 &&
+           ts_node_eq(ts_node_named_child(holder, 0), top)) {
+        top = holder;
+        holder = ts_node_parent(holder);
+    }
+    if (ts_node_is_null(holder)) {
+        return false;
+    }
+    TSNode type = {0};
+    if (strcmp(ts_node_type(holder), "variable_declarator") == 0) {
+        TSNode value = ts_node_child_by_field_name(holder, TS_FIELD("value"));
+        if (ts_node_is_null(value) || !ts_node_eq(value, top)) {
+            return false;
+        }
+        type =
+            ts_contract_type_name(ts_node_child_by_field_name(holder, TS_FIELD("type")), element);
+    } else if (strcmp(ts_node_type(holder), "satisfies_expression") == 0) {
+        uint32_t hn = ts_node_named_child_count(holder);
+        if (hn < 2 || !ts_node_eq(ts_node_named_child(holder, 0), top)) {
+            return false;
+        }
+        type = ts_contract_type_name(ts_node_named_child(holder, hn - 1), element);
+    } else {
+        return false;
+    }
+    /* An untyped holder (no type, or one that names no contract) admits its functions
+     * only from a file-level variable; one inside a function keeps `module.key`,
+     * because the resolver credits that literal's calls to the enclosing function.
+     * So does one excluded by a same-named type or a default export. */
+    if (ts_node_is_null(type)) {
+        if (strcmp(ts_node_type(holder), "variable_declarator") != 0) {
+            return false;
+        }
+        TSNode program = ts_held_file_program(holder);
+        TSNode var = ts_holder_variable_name(holder);
+        if (ts_node_is_null(program) || ts_node_is_null(var) ||
+            ts_held_untyped_excluded_cached(program, var, source)) {
+            return false;
+        }
+    }
+    size_t len = 1;
+    for (int i = 0; i < nseg; i++) {
+        len += strlen(segs[i]) + 1;
+    }
+    char *path = cbm_arena_alloc(a, len);
+    if (!path) {
+        return false;
+    }
+    char *w = path;
+    for (int i = nseg - 1; i >= 0; i--) {
+        *w++ = '.';
+        size_t sl = strlen(segs[i]);
+        memcpy(w, segs[i], sl);
+        w += sl;
+    }
+    *w = '\0';
+    TSNode null_node = {0};
+    out->var = ts_holder_variable_name(holder);
+    out->contract = direct ? type : null_node;
+    out->path = path;
+    /* the fence follows the ROOT type at every depth; `contract` stays direct-only */
+    out->fence = cbm_ts_typed_literal_fence(type, out->var, source);
+    return true;
+}
+
+const char *cbm_ts_typed_literal_fence(TSNode type_name, TSNode var_name, const char *source) {
+    if (!source || ts_node_is_null(type_name) || ts_node_is_null(var_name)) {
+        return "";
+    }
+    uint32_t ts = ts_node_start_byte(type_name);
+    uint32_t te = ts_node_end_byte(type_name);
+    uint32_t vs = ts_node_start_byte(var_name);
+    uint32_t ve = ts_node_end_byte(var_name);
+    return te - ts == ve - vs && memcmp(source + ts, source + vs, te - ts) == 0 ? "#impl" : "";
+}
+
+char *cbm_ts_held_holder_qn(CBMArena *a, const char *module_qn, const char *project,
+                            const char *rel_path, const char *var) {
+    if (module_qn && module_qn[0]) {
+        return cbm_arena_sprintf(a, "%s.%s", module_qn, var);
+    }
+    return cbm_fqn_compute(a, project, rel_path, var);
 }
